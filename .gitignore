@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Build outputs
+build/
+dist/
+
+# Runtime caches, downloads, and local user state
+.covers/
+.pages/
+downloads/
+.prefs.json
+.book_overrides.json
+.calibre_synced.json
+.zlib_account.json
+kindle.json
+crash.log
+
+# Unrelated local CLI binary
+zlib.exe
+
+# OS files
+.DS_Store
+Thumbs.db

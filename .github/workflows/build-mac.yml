@@ -1,0 +1,42 @@
+name: Build macOS App
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build macOS .app bundle
+        run: |
+          chmod +x build_mac.sh
+          ./build_mac.sh
+
+      - name: Package .app bundle
+        run: |
+          test -d "dist/Z-Library Browser.app"
+          ditto -c -k --sequesterRsrc --keepParent \
+            "dist/Z-Library Browser.app" \
+            "dist/Z-Library-Browser-macOS.zip"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Z-Library-Browser-macOS
+          path: dist/Z-Library-Browser-macOS.zip
+          if-no-files-found: error
