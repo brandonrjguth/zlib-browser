@@ -30,6 +30,7 @@ jobs:
       - name: Package .app bundle
         run: |
           test -d "dist/Z-Library Browser.app"
+          find "dist/Z-Library Browser.app" -name "cacert.pem" | grep -q cacert.pem
           ditto -c -k --sequesterRsrc --keepParent \
             "dist/Z-Library Browser.app" \
             "dist/Z-Library-Browser-macOS.zip"

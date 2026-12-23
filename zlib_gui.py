@@ -22,6 +22,7 @@ import os
 import queue
 import re
 import shutil
+import ssl
 import string
 import struct
 import subprocess
@@ -42,6 +43,46 @@ else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
+
+
+def _configure_ssl_certs():
+    """Ensure HTTPS works in packaged macOS builds where OpenSSL does not find
+    system root certificates automatically."""
+    if sys.platform == "win32":
+        return
+    vp = ssl.get_default_verify_paths()
+    has_ca = ((vp.cafile and os.path.isfile(vp.cafile))
+              or (vp.capath and os.path.isdir(vp.capath)))
+    if sys.platform != "darwin" and has_ca:
+        return
+    ca = None
+    try:
+        import certifi
+        cand = certifi.where()
+        if cand and os.path.isfile(cand):
+            ca = cand
+    except Exception:
+        pass
+    if not ca:
+        for cand in ("/etc/ssl/cert.pem",
+                     "/etc/ssl/certs/ca-certificates.crt"):
+            if os.path.isfile(cand):
+                ca = cand
+                break
+    if not ca:
+        return
+    os.environ.setdefault("SSL_CERT_FILE", ca)
+    os.environ.setdefault("REQUESTS_CA_BUNDLE", ca)
+    try:
+        ctx = ssl.create_default_context(cafile=ca)
+        urllib.request.install_opener(
+            urllib.request.build_opener(
+                urllib.request.HTTPSHandler(context=ctx)))
+    except Exception:
+        pass
+
+
+_configure_ssl_certs()
 
 try:
     import zlib_anon
