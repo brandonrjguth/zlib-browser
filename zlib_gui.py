@@ -37,12 +37,22 @@ import webbrowser
 import zipfile
 
 if getattr(sys, "frozen", False):
-    # packaged build: keep downloads/cover cache next to the executable
-    APP_DIR = os.path.dirname(sys.executable)
+    if sys.platform == "darwin":
+        # macOS .app bundle: keep user data outside the bundle so updates
+        # don't wipe downloads/prefs and writes don't break code signing.
+        APP_DIR = os.path.expanduser(
+            "~/Library/Application Support/Z-Library Browser")
+        try:
+            os.makedirs(APP_DIR, exist_ok=True)
+        except OSError:
+            pass
+    else:
+        # Windows packaged build: keep downloads/cover cache next to the exe
+        APP_DIR = os.path.dirname(sys.executable)
 else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
-if APP_DIR not in sys.path:
-    sys.path.insert(0, APP_DIR)
+    if APP_DIR not in sys.path:
+        sys.path.insert(0, APP_DIR)
 
 
 def _configure_ssl_certs():
@@ -115,7 +125,10 @@ MIRRORS = list(dict.fromkeys([
 ]))
 LIBGEN_MIRRORS = ["libgen.li", "libgen.vg", "libgen.la"]
 
-DOWNLOADS_DIR = os.path.join(APP_DIR, "downloads")
+if getattr(sys, "frozen", False) and sys.platform == "darwin":
+    DOWNLOADS_DIR = os.path.expanduser("~/Downloads/Z-Library Browser")
+else:
+    DOWNLOADS_DIR = os.path.join(APP_DIR, "downloads")
 COVER_CACHE_DIR = os.path.join(APP_DIR, ".covers")
 PAGE_CACHE_DIR = os.path.join(APP_DIR, ".pages")
 PREFS_PATH = os.path.join(APP_DIR, ".prefs.json")
@@ -3047,6 +3060,11 @@ def detect_devices():
             names = []
         for name in names:
             path = os.path.join("/Volumes", name)
+            try:
+                if not os.path.isdir(path) or os.path.realpath(path) == "/":
+                    continue
+            except OSError:
+                continue
             kind = classify_device(path, name)
             if kind:
                 devices.append({"kind": kind, "label": name,
@@ -5159,6 +5177,24 @@ class App:
         root.bind_all("<Control-K>", self._focus_search)
         root.bind_all("<Control-f>", self._focus_search)
         root.bind_all("<Control-F>", self._focus_search)
+        if sys.platform == "darwin":
+            root.bind_all("<Command-k>", self._focus_search)
+            root.bind_all("<Command-K>", self._focus_search)
+            root.bind_all("<Command-f>", self._focus_search)
+            root.bind_all("<Command-F>", self._focus_search)
+
+        def _dismiss_menu_on_outside_click(e):
+            p1 = getattr(self, "_card_pop", None)
+            if p1 is None:
+                return
+            p2 = getattr(self, "_card_subpop", None)
+            try:
+                top = e.widget.winfo_toplevel() if e.widget is not None else None
+            except Exception:
+                top = None
+            if top not in (p1, p2):
+                self._close_card_menu()
+        root.bind_all("<Button-1>", _dismiss_menu_on_outside_click, add="+")
         tk.Frame(main, bg=BORDER, height=1).pack(side="top", fill="x")
 
         body = tk.Frame(main, bg=BG)
@@ -5470,7 +5506,13 @@ class App:
             except Exception:
                 pass
         if event.delta:
-            self.canvas.yview_scroll(int(-event.delta / 120), "units")
+            if sys.platform == "darwin":
+                step = -int(event.delta)
+            else:
+                step = int(-event.delta / 120)
+            if step == 0:
+                step = -1 if event.delta > 0 else 1
+            self.canvas.yview_scroll(step, "units")
             self.root.after_idle(self._sync_hover_bounds)
 
     def _size_slide(self, value):
@@ -8756,7 +8798,10 @@ class App:
                     self._close_card_menu()
             self.root.after(25, _do)
 
-        pop.focus_force()
+        try:
+            pop.focus_force()
+        except tk.TclError:
+            pass
         pop.bind("<FocusOut>", _check_focus)
         pop.bind("<Escape>", lambda _e: self._close_card_menu())
 

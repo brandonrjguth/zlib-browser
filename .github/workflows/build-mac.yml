@@ -8,17 +8,17 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-macos:
     runs-on: macos-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
 
@@ -35,8 +35,35 @@ jobs:
             "dist/Z-Library Browser.app" \
             "dist/Z-Library-Browser-macOS.zip"
 
-      - name: Upload macOS artifact
-        uses: actions/upload-artifact@v4
+      - name: Publish tagged release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3.1.0
+        with:
+          files: dist/Z-Library-Browser-macOS.zip
+          generate_release_notes: true
+
+      - name: Publish rolling latest release
+        if: github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3.1.0
+        with:
+          tag_name: latest
+          name: Latest macOS Build
+          body: |
+            Automated macOS build from `${{ github.sha }}`.
+
+            **Install:**
+            1. Download and unzip `Z-Library-Browser-macOS.zip`.
+            2. Drag `Z-Library Browser.app` into **Applications**.
+            3. Run once in Terminal to clear Gatekeeper quarantine (ad-hoc signed):
+               ```sh
+               xattr -cr "/Applications/Z-Library Browser.app"
+               ```
+          files: dist/Z-Library-Browser-macOS.zip
+          make_latest: true
+
+      - name: Upload PR artifact
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: Z-Library-Browser-macOS
           path: dist/Z-Library-Browser-macOS.zip
