@@ -83,8 +83,14 @@ def _configure_ssl_certs():
         return
     os.environ.setdefault("SSL_CERT_FILE", ca)
     os.environ.setdefault("REQUESTS_CA_BUNDLE", ca)
+    def _https_ssl_context():
+        ca = os.environ.get("SSL_CERT_FILE")
+        if ca and os.path.isfile(ca):
+            return ssl.create_default_context(cafile=ca)
+        return ssl.create_default_context()
+
     try:
-        ctx = ssl.create_default_context(cafile=ca)
+        ctx = _https_ssl_context()
         urllib.request.install_opener(
             urllib.request.build_opener(
                 urllib.request.HTTPSHandler(context=ctx)))
@@ -1256,8 +1262,14 @@ def epub_with_cover(epub_path, cover_bytes):
                                     tag = re.sub(r'properties="([^"]*)"',
                                                  r'properties="\1 cover-image"', tag, flags=re.I)
                                 else:
-                                    tag = re.sub(r"/?>\s*$",
-                                                 ' properties="cover-image"/>', tag)
+                                    if tag.rstrip().endswith("/>"):
+                                        tag = re.sub(
+                                            r"\s*/>\s*$",
+                                            ' properties="cover-image"/>', tag)
+                                    else:
+                                        tag = re.sub(
+                                            r"\s*>\s*$",
+                                            ' properties="cover-image">', tag)
                         return tag
                     new_opf = re.sub(r"<item\b[^>]+>", _fix_item, new_opf, flags=re.I)
                     # Fix or add EPUB 2 <meta name="cover" content="..."/>
@@ -2819,6 +2831,258 @@ def mobi_to_epub(mobi_path, out_epub_path, title=None, author=None, cover_bytes=
     return out_epub_path
 
 
+def _is_kepub_path(path):
+    return (path or "").lower().endswith(".kepub.epub")
+
+
+def _kepub_stem(filename):
+    base = os.path.basename(filename or "")
+    low = base.lower()
+    if low.endswith(".kepub.epub"):
+        return base[:-len(".kepub.epub")]
+    return os.path.splitext(base)[0]
+
+
+_KEPUB_TOK_RE = re.compile(
+    r"<\?.*?\?>|<!--.*?-->|<!\[CDATA\[.*?\]\]>|<!DOCTYPE[^>]*>"
+    r"|</[A-Za-z0-9_:\-]+\s*>"
+    r'|<[A-Za-z0-9_:\-]+(?:"[^"]*"|\'[^\']*\'|[^>"\'])*>'
+    r"|[^<]+",
+    re.S,
+)
+_KEPUB_SKIP_TAGS = frozenset({
+    "script", "style", "svg", "math", "pre", "code",
+    "textarea", "select", "option", "title", "head",
+    "rt", "rp", "ruby",
+})
+_KEPUB_BLOCK_TAGS = frozenset({
+    "p", "div", "h1", "h2", "h3", "h4", "h5", "h6",
+    "li", "blockquote", "td", "th", "dt", "dd",
+    "figcaption", "address", "section", "article",
+})
+
+
+def _tag_local_name(tok):
+    m = re.match(r"^</?\s*(?:[A-Za-z0-9_\-]+:)?([A-Za-z0-9_\-]+)", tok)
+    return m.group(1).lower() if m else ""
+
+
+def _xhtml_to_kepub(text):
+    """Add Kobo KEPUB wrappers (#book-columns/#book-inner + koboSpan) to an
+    XHTML content document without altering CSS, entities, or namespaces."""
+    if 'id="book-columns"' in text or "koboSpan" in text:
+        return text
+    out = []
+    in_body = False
+    skip_depth = 0
+    para_idx = 1
+    seg_idx = 0
+    for tok in _KEPUB_TOK_RE.findall(text):
+        if tok.startswith("<?") or tok.startswith("<!"):
+            out.append(tok)
+            continue
+        if tok.startswith("</"):
+            name = _tag_local_name(tok)
+            if name == "body" and in_body:
+                out.append("</div></div>")
+                in_body = False
+            elif name in _KEPUB_SKIP_TAGS and skip_depth > 0:
+                skip_depth -= 1
+            out.append(tok)
+            continue
+        if tok.startswith("<"):
+            name = _tag_local_name(tok)
+            self_closing = tok.rstrip().endswith("/>")
+            out.append(tok)
+            if name == "body" and not self_closing:
+                in_body = True
+                out.append('<div id="book-columns"><div id="book-inner">')
+            elif not self_closing:
+                if name in _KEPUB_SKIP_TAGS:
+                    skip_depth += 1
+                if in_body and name in _KEPUB_BLOCK_TAGS:
+                    para_idx += 1
+                    seg_idx = 0
+            continue
+        # Text node
+        if in_body and skip_depth == 0 and tok.strip():
+            # Preserve exact leading/trailing whitespace outside koboSpan
+            lead_len = len(tok) - len(tok.lstrip())
+            trail_len = len(tok) - len(tok.rstrip())
+            lead = tok[:lead_len]
+            trail = tok[len(tok) - trail_len:] if trail_len else ""
+            core = tok[lead_len:len(tok) - trail_len if trail_len else len(tok)]
+            if lead:
+                out.append(lead)
+            parts = re.split(r"((?<=[.!?])\s+)", core)
+            for p in parts:
+                if not p:
+                    continue
+                if p.strip():
+                    seg_idx += 1
+                    out.append(
+                        f'<span class="koboSpan" id="kobo.{para_idx}.{seg_idx}">'
+                        f"{p}</span>")
+                else:
+                    out.append(p)
+            if trail:
+                out.append(trail)
+        else:
+            out.append(tok)
+    return "".join(out)
+
+
+def _kepub_xhtml_to_epub(text):
+    """Strip Kobo KEPUB wrappers (#book-columns/#book-inner + koboSpan) back
+    to standard EPUB XHTML without altering CSS, entities, or namespaces."""
+    if "koboSpan" not in text and "book-columns" not in text and "book-inner" not in text:
+        return text
+    out = []
+    span_stack = []
+    div_stack = []
+    for tok in _KEPUB_TOK_RE.findall(text):
+        if tok.startswith("<?") or tok.startswith("<!"):
+            out.append(tok)
+            continue
+        if tok.startswith("</"):
+            name = _tag_local_name(tok)
+            if name == "span" and span_stack:
+                if span_stack.pop():
+                    continue
+            elif name == "div" and div_stack:
+                if div_stack.pop():
+                    continue
+            out.append(tok)
+            continue
+        if tok.startswith("<"):
+            name = _tag_local_name(tok)
+            self_closing = tok.rstrip().endswith("/>")
+            if not self_closing and name == "span":
+                is_kobo = bool(re.search(
+                    r'\bclass\s*=\s*["\'][^"\']*\bkoboSpan\b[^"\']*["\']', tok, re.I))
+                span_stack.append(is_kobo)
+                if is_kobo:
+                    continue
+            elif not self_closing and name == "div":
+                is_wrapper = bool(re.search(
+                    r'\bid\s*=\s*["\'](?:book-columns|book-inner)["\']', tok, re.I))
+                div_stack.append(is_wrapper)
+                if is_wrapper:
+                    continue
+            out.append(tok)
+            continue
+        out.append(tok)
+    return "".join(out)
+
+
+def _epub_spine_xhtml_entries(zf):
+    """Return archive entry names for spine XHTML content documents."""
+    names = set(zf.namelist())
+    opf_path = None
+    cont = next((n for n in names if n.endswith("container.xml")), None)
+    if cont:
+        cm = re.search(r'full-path="([^"]+)"',
+                       zf.read(cont).decode("utf-8", "replace"))
+        if cm:
+            opf_path = cm.group(1)
+    if not opf_path or opf_path not in names:
+        opf_path = next((n for n in names if n.endswith(".opf")), None)
+    if not opf_path or opf_path not in names:
+        return {n for n in names if n.lower().endswith((".xhtml", ".html", ".htm"))}
+    opf_dir = os.path.dirname(opf_path)
+    opf_text = zf.read(opf_path).decode("utf-8", "replace")
+    id_to_href = {}
+    nav_ids = set()
+    for it in re.findall(r"<item\b[^>]+>", opf_text, re.I):
+        idm = re.search(r'id="([^"]+)"', it, re.I)
+        hm = re.search(r'href="([^"]+)"', it, re.I)
+        mtm = re.search(r'media-type="([^"]+)"', it, re.I)
+        if not idm or not hm:
+            continue
+        iid = idm.group(1)
+        mt = (mtm.group(1) if mtm else "").lower()
+        if mt != "application/xhtml+xml" and not hm.group(1).lower().endswith((".xhtml", ".html", ".htm")):
+            continue
+        if re.search(r'properties="[^"]*\bnav\b[^"]*"', it, re.I):
+            nav_ids.add(iid)
+        href = urllib.parse.unquote(hm.group(1))
+        full = (f"{opf_dir}/{href}" if opf_dir else href).lstrip("/")
+        parts = []
+        for p in full.split("/"):
+            if p == "..":
+                if parts:
+                    parts.pop()
+            elif p and p != ".":
+                parts.append(p)
+        id_to_href[iid] = "/".join(parts)
+    entries = set()
+    for ir in re.findall(r"<itemref\b[^>]+>", opf_text, re.I):
+        rm = re.search(r'idref="([^"]+)"', ir, re.I)
+        if rm and rm.group(1) in id_to_href and rm.group(1) not in nav_ids:
+            cand = id_to_href[rm.group(1)]
+            if cand in names:
+                entries.add(cand)
+    return entries or {n for n in names if n.lower().endswith((".xhtml", ".html", ".htm"))}
+
+
+def epub_to_kepub(epub_path, out_kepub_path, cover_bytes=None):
+    """Convert an EPUB to Kobo KEPUB (.kepub.epub) using pure Python so Kobo
+    opens it in its modern ACCESS/WebKit engine instead of legacy RMSDK."""
+    if cover_bytes:
+        src_bytes = epub_with_cover(epub_path, cover_bytes)
+        src_ctx = io.BytesIO(src_bytes)
+    else:
+        src_ctx = epub_path
+    with zipfile.ZipFile(src_ctx, "r") as zin:
+        names = zin.namelist()
+        spine_set = _epub_spine_xhtml_entries(zin)
+        with zipfile.ZipFile(out_kepub_path, "w",
+                             compression=zipfile.ZIP_DEFLATED) as zout:
+            if "mimetype" in names:
+                zout.writestr("mimetype", zin.read("mimetype"),
+                              compress_type=zipfile.ZIP_STORED)
+            for info in zin.infolist():
+                if info.filename == "mimetype":
+                    continue
+                raw = zin.read(info.filename)
+                if info.filename in spine_set:
+                    txt = raw.decode("utf-8", "replace")
+                    txt = _xhtml_to_kepub(txt)
+                    zout.writestr(info.filename, txt.encode("utf-8"),
+                                  compress_type=zipfile.ZIP_DEFLATED)
+                else:
+                    zout.writestr(info, raw)
+    return out_kepub_path
+
+
+def kepub_to_epub(kepub_path, out_epub_path, cover_bytes=None):
+    """Convert a Kobo KEPUB (.kepub.epub) back to a clean standard .epub."""
+    if cover_bytes:
+        src_bytes = epub_with_cover(kepub_path, cover_bytes)
+        src_ctx = io.BytesIO(src_bytes)
+    else:
+        src_ctx = kepub_path
+    with zipfile.ZipFile(src_ctx, "r") as zin:
+        names = zin.namelist()
+        with zipfile.ZipFile(out_epub_path, "w",
+                             compression=zipfile.ZIP_DEFLATED) as zout:
+            if "mimetype" in names:
+                zout.writestr("mimetype", zin.read("mimetype"),
+                              compress_type=zipfile.ZIP_STORED)
+            for info in zin.infolist():
+                if info.filename == "mimetype":
+                    continue
+                raw = zin.read(info.filename)
+                if info.filename.lower().endswith((".xhtml", ".html", ".htm")):
+                    txt = raw.decode("utf-8", "replace")
+                    txt = _kepub_xhtml_to_epub(txt)
+                    zout.writestr(info.filename, txt.encode("utf-8"),
+                                  compress_type=zipfile.ZIP_DEFLATED)
+                else:
+                    zout.writestr(info, raw)
+    return out_epub_path
+
+
 def _prune_empty_dirs(start_dir, stop_root):
     """Remove empty directories walking upward from start_dir, stopping before
     stop_root (never removes stop_root or any SYS_DIRS directory)."""
@@ -3473,9 +3737,38 @@ def list_books(root, limit=5000, device_kind=None):
     return books, dirs
 
 
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block any HTTP redirect that downgrades from HTTPS to a non-HTTPS URL."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlparse(newurl).scheme.lower() != "https":
+            raise ValueError(f"Skipped non-HTTPS redirect: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _require_https_url(url):
+    if urllib.parse.urlparse(url or "").scheme.lower() != "https":
+        raise ValueError(f"Skipped non-HTTPS download URL: {url}")
+    return url
+
+
+def _https_urlopen(req, timeout=300):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    _require_https_url(url)
+    ca = os.environ.get("SSL_CERT_FILE")
+    ctx = (ssl.create_default_context(cafile=ca)
+           if ca and os.path.isfile(ca)
+           else ssl.create_default_context())
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=ctx),
+        _HttpsOnlyRedirectHandler())
+    return opener.open(req, timeout=timeout)
+
+
 def stream_fetch(sess, url, fh, on_progress):
     """GET url into file handle fh, solving the browser check (which often
     arrives as HTTP 503) if needed. Returns (bytes_written, final_url)."""
+    _require_https_url(url)
+
     def headers():
         h = {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"}
         if sess.cookies:
@@ -3484,7 +3777,7 @@ def stream_fetch(sess, url, fh, on_progress):
 
     def open_url():
         try:
-            return urllib.request.urlopen(
+            return _https_urlopen(
                 urllib.request.Request(url, headers=headers()), timeout=300)
         except urllib.error.HTTPError as e:
             if e.code in (503, 403):
@@ -3514,9 +3807,9 @@ def stream_fetch(sess, url, fh, on_progress):
     return n, resp.geturl()
 
 
-def libgen_find_epub(title, author="", isbn=""):
-    """Search LibGen mirrors for an English EPUB matching title/author/isbn.
-    Returns (mirror, md5, size_str) or None."""
+def libgen_find_epubs(title, author="", isbn=""):
+    """Search LibGen mirrors over HTTPS for English EPUB matches.
+    Returns list of (mirror, md5, size_str) candidates in priority order."""
     raw_t = (title or "").strip()
     short_t = re.sub(r"\s*[\(\[].*?[\)\]]", "", raw_t)
     short_t = re.split(r"\s*[:—–]\s*", short_t, maxsplit=1)[0].strip() or raw_t
@@ -3531,6 +3824,8 @@ def libgen_find_epub(title, author="", isbn=""):
         queries.append(short_t)
     t_low = short_t.lower()
     a_low = prim_a.lower()
+    results = []
+    seen = set()
 
     for mirror in LIBGEN_MIRRORS:
         for q in queries:
@@ -3542,10 +3837,10 @@ def libgen_find_epub(title, author="", isbn=""):
                 req = urllib.request.Request(
                     url, headers={"User-Agent": UA,
                                   "Accept-Language": "en-US,en;q=0.9"})
-                with urllib.request.urlopen(req, timeout=15) as resp:
+                with _https_urlopen(req, timeout=15) as resp:
                     page = resp.read().decode("utf-8", "replace")
             except Exception:
-                break  # mirror unreachable, try next mirror
+                break  # mirror unreachable or non-HTTPS, try next mirror
             candidates = []
             for row in re.findall(r"<tr[^>]*>(.*?)</tr>", page, re.S | re.I):
                 if "ads.php?md5=" not in row:
@@ -3580,24 +3875,38 @@ def libgen_find_epub(title, author="", isbn=""):
             if candidates:
                 candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
                 _, _, md5, size_str = candidates[0]
-                return mirror, md5, size_str
-    return None
+                key = (mirror, md5.lower())
+                if key not in seen:
+                    seen.add(key)
+                    results.append((mirror, md5, size_str))
+                break
+    return results
+
+
+def libgen_find_epub(title, author="", isbn=""):
+    """Search LibGen mirrors over HTTPS for an English EPUB matching
+    title/author/isbn. Returns (mirror, md5, size_str) or None."""
+    hits = libgen_find_epubs(title, author, isbn)
+    return hits[0] if hits else None
 
 
 def libgen_stream_download(mirror, md5, fh, on_progress):
-    """Resolve ads.php?md5=... -> get.php?md5=...&key=... and stream into fh."""
+    """Resolve ads.php?md5=... -> get.php?md5=...&key=... over HTTPS only
+    and stream into fh. Raises ValueError if any download link is non-HTTPS."""
     ads_url = f"https://{mirror}/ads.php?md5={md5}"
     req = urllib.request.Request(
         ads_url, headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with _https_urlopen(req, timeout=20) as resp:
         ads_html = resp.read().decode("utf-8", "replace")
-    gm = re.search(r'href="(get\.php\?md5=[^"]+)"', ads_html, re.I)
+    gm = re.search(r'href="([^"]*get\.php\?md5=[^"]+)"', ads_html, re.I)
     if not gm:
         raise RuntimeError("Could not find LibGen download link")
-    dl_url = f"https://{mirror}/" + html.unescape(gm.group(1))
+    raw_href = html.unescape(gm.group(1)).strip()
+    dl_url = urllib.parse.urljoin(ads_url, raw_href)
+    _require_https_url(dl_url)
     req2 = urllib.request.Request(
         dl_url, headers={"User-Agent": UA, "Referer": ads_url})
-    resp2 = urllib.request.urlopen(req2, timeout=300)
+    resp2 = _https_urlopen(req2, timeout=300)
     total = int(resp2.headers.get("Content-Length") or 0)
     n = 0
     while True:
@@ -6613,9 +6922,11 @@ class App:
         self._refresh_pill = IconButton(
             dtop, refresh_icon_photo, self.refresh_devices, size=32)
         self._refresh_pill.cv.pack(side="right")
-        tk.Label(dhead, text="Connected Kobo or Kindle over USB", bg=BG,
-                 fg=FG2, font="zf11", anchor="w").pack(fill="x",
-                                                       pady=(px(3), px(10)))
+        self._dev_status_lbl = tk.Label(
+            dhead,
+            text="Connect a Kobo or Kindle over USB — it will appear automatically.",
+            bg=BG, fg=FG2, font="zf11", anchor="w")
+        self._dev_status_lbl.pack(fill="x", pady=(px(3), px(10)))
         self._dev_chip_frame = tk.Frame(dhead, bg=BG)
         self._dev_chip_frame.pack(fill="x", pady=(0, px(4)))
         dmeta = tk.Frame(dhead, bg=BG)
@@ -7265,13 +7576,12 @@ class App:
             w.destroy()
         self._update_usb_badge()
         if not devices:
+            self._dev_status_lbl.configure(
+                text="Connect a Kobo or Kindle over USB — it will appear automatically.",
+                fg=FG2)
             self._dev_title.configure(text="No device connected")
             self._dev_books = []
             self._render_grid(self._dev_grid, [], "device")
-            tk.Label(self._dev_chip_frame,
-                     text="Connect a Kobo or Kindle over USB — it will "
-                          "appear automatically.",
-                     bg=BG, fg=FG2, font="zf10").pack(anchor="w")
             self.set_status("Ready.", FG2)
             return
         self._dev_sel = 0
@@ -7280,7 +7590,10 @@ class App:
     def _select_device(self, idx):
         self._dev_sel = idx
         if idx < len(self._devices):
-            label = self._devices[idx].get("label") or "Device"
+            dev = self._devices[idx]
+            kind = (dev.get("kind") or "").title() or "Device"
+            self._dev_status_lbl.configure(text=f"{kind} connected", fg=FG)
+            label = dev.get("label") or "Device"
             self._dev_title.configure(text=f"On {label}")
             self.refresh_device_books(idx)
 
@@ -8067,22 +8380,25 @@ class App:
                     self.post({
                         "t": "status", "color": FG2,
                         "text": f"Z-Library limit hit — trying LibGen for '{title}'…"})
-                    lg = libgen_find_epub(
+                    lg_hits = libgen_find_epubs(
                         title,
                         (info or {}).get("author") or book.get("author") or "",
                         (info or {}).get("isbn") or "")
-                    if lg:
-                        lg_mirror, lg_md5, _ = lg
-                        with open(tmp, "wb") as fh:
-                            n, final_url = libgen_stream_download(
-                                lg_mirror, lg_md5, fh,
-                                lambda d, t: self._xfer_update(
-                                    jid, title, d, t,
-                                    label=f"LibGen · {fmt_size(d)}"))
-                        with open(tmp, "rb") as chk2:
-                            if chk2.read(2) == b"PK" and zipfile.is_zipfile(tmp):
-                                is_html_resp = False
-                                bad_epub = False
+                    for lg_mirror, lg_md5, _ in lg_hits:
+                        try:
+                            with open(tmp, "wb") as fh:
+                                n, final_url = libgen_stream_download(
+                                    lg_mirror, lg_md5, fh,
+                                    lambda d, t: self._xfer_update(
+                                        jid, title, d, t,
+                                        label=f"LibGen · {fmt_size(d)}"))
+                            with open(tmp, "rb") as chk2:
+                                if chk2.read(2) == b"PK" and zipfile.is_zipfile(tmp):
+                                    is_html_resp = False
+                                    bad_epub = False
+                                    break
+                        except Exception:
+                            continue
                 if is_html_resp or bad_epub:
                     if b"daily limit" in head_low or b"more than 5 downloads" in head_low:
                         raise RuntimeError(
@@ -8219,22 +8535,34 @@ class App:
         self.post({"t": "status", "color": FG2,
                    "text": f"Downloading '{title}'…"})
         try:
-            lg = libgen_find_epub(title, author, isbn)
-            if not lg:
+            lg_hits = libgen_find_epubs(title, author, isbn)
+            if not lg_hits:
                 raise RuntimeError(
-                    f"No English EPUB found for '{title}'.")
-            mirror, md5, _ = lg
-            with open(tmp, "wb") as fh:
-                n, _ = libgen_stream_download(
-                    mirror, md5, fh,
-                    lambda d, t: self._xfer_update(
-                        jid, title, d, t,
-                        label=f"Downloading · {fmt_size(d)}"))
-            with open(tmp, "rb") as chk:
-                if chk.read(2) != b"PK" or not zipfile.is_zipfile(tmp):
-                    raise RuntimeError(
-                        "Download from LibGen was incomplete or corrupted — "
-                        "please try again.")
+                    f"No HTTPS English EPUB found for '{title}'.")
+            last_err = None
+            n = 0
+            ok_dl = False
+            for mirror, md5, _ in lg_hits:
+                try:
+                    with open(tmp, "wb") as fh:
+                        n, _ = libgen_stream_download(
+                            mirror, md5, fh,
+                            lambda d, t: self._xfer_update(
+                                jid, title, d, t,
+                                label=f"Downloading · {fmt_size(d)}"))
+                    with open(tmp, "rb") as chk:
+                        if chk.read(2) == b"PK" and zipfile.is_zipfile(tmp):
+                            ok_dl = True
+                            break
+                        last_err = RuntimeError(
+                            "Download from LibGen was incomplete or corrupted — "
+                            "please try again.")
+                except Exception as ex:
+                    last_err = ex
+                    continue
+            if not ok_dl:
+                raise last_err or RuntimeError(
+                    f"No HTTPS English EPUB download succeeded for '{title}'.")
             name = sanitize_filename(
                 f"{title} - {author}" if author else title) + ".epub"
             path = os.path.join(out, name)
@@ -8342,6 +8670,13 @@ class App:
                     dest = os.path.join(out, clean_name)
                     kfx_to_epub(src, dest, title=title, author=author,
                                 cover_bytes=custom_cov)
+                elif _is_kepub_path(src):
+                    self._xfer_update(jid, title, 1, 2,
+                                      label="Converting KEPUB to EPUB…")
+                    dest = os.path.join(out, _kepub_stem(src) + ".epub")
+                    kepub_to_epub(src, dest, cover_bytes=custom_cov)
+                    if custom_cov and os.path.isfile(dest):
+                        set_custom_cover(dest, os.path.getsize(dest), custom_cov)
                 else:
                     dest = os.path.join(out, os.path.basename(src))
                     if os.path.abspath(src) != os.path.abspath(dest):
@@ -9675,25 +10010,51 @@ class App:
                 update_kindle_thumbnail(dest, custom_cov)
             return dest
         else:
-            # Kobo: everything becomes a clean .epub with the cover embedded
+            # Kobo: everything becomes a clean .kepub.epub (Kobo WebKit engine)
+            # with the cover embedded so CSS and font scaling work natively.
             if ext == ".epub":
-                dest = os.path.join(target, os.path.basename(src))
-                if custom_cov:
-                    with open(dest, "wb") as f:
-                        f.write(epub_with_cover(src, custom_cov))
+                dest = os.path.join(target, _kepub_stem(src) + ".kepub.epub")
+                if _is_kepub_path(src):
+                    if custom_cov:
+                        with open(dest, "wb") as f:
+                            f.write(epub_with_cover(src, custom_cov))
+                    else:
+                        shutil.copyfile(src, dest)
                 else:
-                    shutil.copyfile(src, dest)
+                    epub_to_kepub(src, dest, cover_bytes=custom_cov)
                 clear_kobo_cover_cache(device["path"], dest)
                 return dest
             if ext == ".kfx":
-                dest = os.path.join(target, stem + ".epub")
-                kfx_to_epub(src, dest, title=title, author=author,
-                            cover_bytes=custom_cov)
+                dest = os.path.join(target, stem + ".kepub.epub")
+                fd, tmp_ep = tempfile.mkstemp(suffix=".epub")
+                os.close(fd)
+                try:
+                    kfx_to_epub(src, tmp_ep, title=title, author=author,
+                                cover_bytes=custom_cov)
+                    epub_to_kepub(tmp_ep, dest)
+                finally:
+                    if os.path.isfile(tmp_ep):
+                        try:
+                            os.remove(tmp_ep)
+                        except OSError:
+                            pass
+                clear_kobo_cover_cache(device["path"], dest)
                 return dest
             if ext in (".mobi", ".azw", ".azw2", ".azw3"):
-                dest = os.path.join(target, stem + ".epub")
-                mobi_to_epub(src, dest, title=title, author=author,
-                             cover_bytes=custom_cov)
+                dest = os.path.join(target, stem + ".kepub.epub")
+                fd, tmp_ep = tempfile.mkstemp(suffix=".epub")
+                os.close(fd)
+                try:
+                    mobi_to_epub(src, tmp_ep, title=title, author=author,
+                                 cover_bytes=custom_cov)
+                    epub_to_kepub(tmp_ep, dest)
+                finally:
+                    if os.path.isfile(tmp_ep):
+                        try:
+                            os.remove(tmp_ep)
+                        except OSError:
+                            pass
+                clear_kobo_cover_cache(device["path"], dest)
                 return dest
             dest = os.path.join(target, os.path.basename(src))
             shutil.copyfile(src, dest)
@@ -9727,24 +10088,41 @@ class App:
                     except OSError:
                         pass
                 if device.get("kind") == "kobo":
-                    if ext == ".epub":
+                    if ext == ".epub" and _is_kepub_path(src):
                         updated = epub_with_cover(src, img_bytes)
                         tmp_out = src + ".tmp"
                         with open(tmp_out, "wb") as f:
                             f.write(updated)
                         os.replace(tmp_out, src)
                         new_path = src
+                    elif ext == ".epub":
+                        new_path = os.path.join(
+                            os.path.dirname(src),
+                            _kepub_stem(src) + ".kepub.epub")
+                        epub_to_kepub(src, new_path, cover_bytes=img_bytes)
+                        if os.path.abspath(new_path) != os.path.abspath(src) and os.path.isfile(src):
+                            os.remove(src)
                     elif ext == ".kfx":
-                        new_path = os.path.splitext(src)[0] + ".epub"
-                        kfx_to_epub(src, new_path, title=title, author=author,
+                        new_path = os.path.join(
+                            os.path.dirname(src),
+                            _kepub_stem(src) + ".kepub.epub")
+                        fd, tmp_ep = tempfile.mkstemp(suffix=".epub")
+                        os.close(fd)
+                        kfx_to_epub(src, tmp_ep, title=title, author=author,
                                     cover_bytes=img_bytes)
-                        if os.path.abspath(new_path) != os.path.abspath(src):
+                        epub_to_kepub(tmp_ep, new_path)
+                        if os.path.abspath(new_path) != os.path.abspath(src) and os.path.isfile(src):
                             os.remove(src)
                     elif ext in (".mobi", ".azw", ".azw2", ".azw3"):
-                        new_path = os.path.splitext(src)[0] + ".epub"
-                        mobi_to_epub(src, new_path, title=title, author=author,
+                        new_path = os.path.join(
+                            os.path.dirname(src),
+                            _kepub_stem(src) + ".kepub.epub")
+                        fd, tmp_ep = tempfile.mkstemp(suffix=".epub")
+                        os.close(fd)
+                        mobi_to_epub(src, tmp_ep, title=title, author=author,
                                      cover_bytes=img_bytes)
-                        if os.path.abspath(new_path) != os.path.abspath(src):
+                        epub_to_kepub(tmp_ep, new_path)
+                        if os.path.abspath(new_path) != os.path.abspath(src) and os.path.isfile(src):
                             os.remove(src)
                     else:
                         raise ValueError(f"Cannot embed cover into {ext} on Kobo.")
