@@ -8843,9 +8843,10 @@ class App:
         into real clickable Z-Library book cards)."""
         try:
             url = (f"https://{self.session.domain}/s/?q="
-                   + urllib.parse.quote(query))
+                   + urllib.parse.quote(query)
+                   + "&languages%5B%5D=english&extensions%5B%5D=epub")
             page_html = self.get_page(url)
-            books = parse_cards(page_html)
+            books = parse_search_cards(page_html)
             # Prefer EPUB results first
             books.sort(key=lambda b: 0 if (b.get("extension") or "").lower() == "epub" else 1)
             return books[:limit]
@@ -8912,28 +8913,38 @@ class App:
                     self.post({"t": "glm_status", "seq": seq,
                                "text": f"Finding “{rt}” in Z-Library…"})
                     # 1. Try cached result from GLM's own search_catalog call
-                    match = cache.get(f"{rt.lower()}|{ra.lower()}")
-                    if not match:
-                        nt = rt.lower()
-                        for ck, cv in cache.items():
+                    nt = rt.lower()
+                    na = ra.lower()
+                    match = cache.get(f"{nt}|{na}")
+                    if not match and na:
+                        for cv in cache.values():
                             ct = (cv.get("title") or "").lower()
-                            if nt and (nt == ct or nt in ct):
+                            ca = (cv.get("author") or "").lower()
+                            if nt and (nt == ct or nt in ct) and (na in ca or ca in na):
+                                match = cv
+                                break
+                    if not match:
+                        for cv in cache.values():
+                            ct = (cv.get("title") or "").lower()
+                            if nt and nt == ct:
                                 match = cv
                                 break
                     # 2. Live Z-Library search fallback
                     if not match:
                         hits = self._glm_search_catalog(
-                            f"{rt} {ra}".strip(), limit=4)
+                            f"{rt} {ra}".strip(), limit=6)
+                        if not hits and ra:
+                            hits = self._glm_search_catalog(rt, limit=6)
                         if hits:
-                            nt = rt.lower()
-                            na = ra.lower()
                             best = None
                             for h in hits:
                                 ht = (h.get("title") or "").lower()
                                 ha = (h.get("author") or "").lower()
-                                sc = (3 if nt in ht else 0) + (
-                                    2 if na and na in ha else 0) + (
-                                    1 if (h.get("extension") or "").lower() == "epub" else 0)
+                                sc = (
+                                    (5 if ht == nt else (3 if nt in ht else 0))
+                                    + (3 if na and (na in ha or ha in na) else 0)
+                                    + (1 if (h.get("extension") or "").lower() == "epub" else 0)
+                                )
                                 if best is None or sc > best[0]:
                                     best = (sc, h)
                             match = best[1] if best else hits[0]
@@ -8956,47 +8967,102 @@ class App:
         self.run(work)
 
     def _render_glm_results(self):
-        if not hasattr(self, "_ai_grid"):
+        if not hasattr(self, "_ai_reasons"):
             return
         self._ai_summary_lbl.configure(text=self._glm_summary or "")
         for w in self._ai_grid.winfo_children():
             w.destroy()
         for w in self._ai_reasons.winfo_children():
             w.destroy()
-        if self._glm_books:
-            self._render_grid(self._ai_grid, self._glm_books, "search")
-        if self._glm_reasons:
-            tk.Label(self._ai_reasons, text="Why GLM picked these",
-                     bg=BG, fg=FG, font="zf12b", anchor="w").pack(
-                         fill="x", pady=(px(6), px(6)))
-            for r in self._glm_reasons:
-                card = tk.Frame(self._ai_reasons, bg=CARD,
-                                highlightbackground=CARD_BORDER,
-                                highlightthickness=1)
-                card.pack(fill="x", pady=(0, px(6)))
-                inner = tk.Frame(card, bg=CARD)
-                inner.pack(fill="x", padx=px(12), pady=px(8))
-                top_r = tk.Frame(inner, bg=CARD)
-                top_r.pack(fill="x")
-                title_lbl = f"{r['title']}"
-                if r.get("author"):
-                    title_lbl += f" — {r['author']}"
-                tk.Label(top_r, text=title_lbl, bg=CARD, fg=FG,
-                         font="zf10b", anchor="w").pack(side="left")
-                if r.get("book"):
-                    Pill(top_r, "Open",
-                         lambda b=r["book"]: self.open_detail(b),
-                         kind="secondary", height=26, bg=CARD).cv.pack(side="right")
-                else:
-                    Pill(top_r, "Search",
-                         lambda q=f"{r['title']} {r.get('author', '')}".strip(): (
-                             self.show_home(), self.do_search(1, q=q)),
-                         kind="secondary", height=26, bg=CARD).cv.pack(side="right")
-                if r.get("reason"):
-                    tk.Label(inner, text=r["reason"], bg=CARD, fg=FG2,
-                             font="zf9", anchor="w", justify="left",
-                             wraplength=px(700)).pack(
-                                 fill="x", pady=(px(2), 0))
+        self._prune_covers()
+        if not self._glm_reasons:
+            return
+        pw, ph = px(116), int(px(116) * POSTER_RATIO)
+        ph_key = (pw, ph, "book")
+        if ph_key not in self._ph_cache:
+            self._ph_cache[ph_key] = placeholder_photo(
+                pw, ph, radius=px(8), book_style=True)
+        placeholder = self._ph_cache[ph_key]
+
+        for i, r in enumerate(self._glm_reasons):
+            book = r.get("book")
+            card = tk.Frame(self._ai_reasons, bg=CARD,
+                            highlightbackground=CARD_BORDER,
+                            highlightthickness=1,
+                            cursor="hand2")
+            card.pack(fill="x", pady=(0, px(10)))
+            row = tk.Frame(card, bg=CARD)
+            row.pack(fill="x", padx=px(14), pady=px(14))
+
+            # Left: Poster cover
+            poster = tk.Label(row, image=placeholder, bg=CARD,
+                              width=pw, height=ph, cursor="hand2")
+            poster.image = placeholder
+            poster.pack(side="left", anchor="n")
+            if book and book.get("cover"):
+                key = ("ai_card", i, book.get("cover", ""), pw, ph)
+                self._cover_widgets[key] = poster
+                self._cover_loader.request(book.get("cover", ""), key)
+
+            # Right: Title, Author, "Why it was chosen:", blurb
+            info_col = tk.Frame(row, bg=CARD)
+            info_col.pack(side="left", fill="both", expand=True,
+                          padx=(px(20), 0), anchor="n")
+
+            top_r = tk.Frame(info_col, bg=CARD)
+            top_r.pack(fill="x")
+            title_lbl = tk.Label(top_r, text=r["title"], bg=CARD, fg=FG,
+                                 font="zf13b", anchor="w", justify="left",
+                                 cursor="hand2")
+            title_lbl.pack(side="left", fill="x", expand=True)
+
+            if book:
+                open_fn = lambda b=book: self.open_detail(b)
+                rclick_fn = lambda b=book: self._open_card_menu(b, "search")
+                Pill(top_r, "Open", open_fn,
+                     kind="secondary", height=28, bg=CARD).cv.pack(
+                         side="right", padx=(px(12), 0))
+            else:
+                q_str = f"{r['title']} {r.get('author', '')}".strip()
+                open_fn = lambda q=q_str: (self.show_home(), self.do_search(1, q=q))
+                rclick_fn = None
+                Pill(top_r, "Search", open_fn,
+                     kind="secondary", height=28, bg=CARD).cv.pack(
+                         side="right", padx=(px(12), 0))
+
+            author_lbl = None
+            if r.get("author"):
+                author_lbl = tk.Label(info_col, text=r["author"], bg=CARD,
+                                      fg=FG2, font="zf10", anchor="w",
+                                      cursor="hand2")
+                author_lbl.pack(fill="x", pady=(px(2), 0))
+
+            why_hdr = None
+            why_lbl = None
+            if r.get("reason"):
+                why_hdr = tk.Label(info_col, text="Why it was chosen:",
+                                   bg=CARD, fg=FG2, font="zf9b", anchor="w",
+                                   cursor="hand2")
+                why_hdr.pack(fill="x", pady=(px(14), px(2)))
+                why_lbl = tk.Label(info_col, text=r["reason"], bg=CARD, fg=FG,
+                                   font="zf10", anchor="w", justify="left",
+                                   wraplength=px(580), cursor="hand2")
+                why_lbl.pack(fill="x")
+
+            click_targets = [card, row, poster, info_col, title_lbl]
+            if author_lbl is not None:
+                click_targets.append(author_lbl)
+            if why_hdr is not None:
+                click_targets.append(why_hdr)
+            if why_lbl is not None:
+                click_targets.append(why_lbl)
+            for w in click_targets:
+                w.bind("<Button-1>", lambda _e, fn=open_fn: fn())
+                if rclick_fn is not None:
+                    w.bind("<Button-3>", lambda _e, fn=rclick_fn: fn())
+                    if sys.platform == "darwin":
+                        w.bind("<Button-2>", lambda _e, fn=rclick_fn: fn())
+                        w.bind("<Control-Button-1>", lambda _e, fn=rclick_fn: fn())
 
     # ------------------------------------------------------------ search
 
