@@ -17,6 +17,7 @@ downloads/
 .book_overrides.json
 .calibre_synced.json
 .zlib_account.json
+.glm_config.json
 kindle.json
 crash.log
 

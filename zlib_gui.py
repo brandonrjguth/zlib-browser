@@ -140,6 +140,13 @@ PAGE_CACHE_DIR = os.path.join(APP_DIR, ".pages")
 PREFS_PATH = os.path.join(APP_DIR, ".prefs.json")
 CALIBRE_SYNC_PATH = os.path.join(APP_DIR, ".calibre_synced.json")
 BOOK_OVERRIDES_PATH = os.path.join(APP_DIR, ".book_overrides.json")
+GLM_CONFIG_PATH = os.path.join(APP_DIR, ".glm_config.json")
+GLM_PRESETS = {
+    "zai": ("Z.ai Global", "https://api.z.ai/api/coding/paas/v4"),
+    "bigmodel": ("BigModel CN", "https://open.bigmodel.cn/api/coding/paas/v4"),
+}
+GLM_DEFAULT_BASE_URL = GLM_PRESETS["zai"][1]
+GLM_DEFAULT_MODEL = "glm-5.1"
 ZLIB_ACCOUNT_PATH = os.path.join(
     os.path.expanduser("~"), ".config", "zlib-anon", "zlib_account.json")
 PAGE_TTL = 24 * 3600      # re-fetch a page after a day; before that, instant
@@ -3374,6 +3381,350 @@ def clear_zlib_account():
         pass
 
 
+def load_glm_config():
+    """Load saved Z.ai/BigModel GLM Coding Plan configuration."""
+    cfg = {
+        "api_key": "",
+        "base_url": GLM_DEFAULT_BASE_URL,
+        "model": GLM_DEFAULT_MODEL,
+        "include_library": True,
+    }
+    if not os.path.isfile(GLM_CONFIG_PATH):
+        return cfg
+    try:
+        with open(GLM_CONFIG_PATH, encoding="utf-8") as f:
+            raw = json.load(f) or {}
+        if isinstance(raw, dict):
+            if raw.get("base_url"):
+                cfg["base_url"] = str(raw["base_url"]).strip().rstrip("/")
+            if raw.get("model"):
+                cfg["model"] = str(raw["model"]).strip()
+            if "include_library" in raw:
+                cfg["include_library"] = bool(raw["include_library"])
+            key = raw.get("api_key") or ""
+            if key and zlib_anon:
+                try:
+                    key = zlib_anon._decrypt_password(key)
+                except Exception:
+                    key = ""
+            cfg["api_key"] = str(key).strip()
+    except Exception:
+        pass
+    return cfg
+
+
+def save_glm_config(cfg):
+    os.makedirs(os.path.dirname(GLM_CONFIG_PATH) or ".", exist_ok=True)
+    stored = {
+        "base_url": (cfg.get("base_url") or GLM_DEFAULT_BASE_URL).strip().rstrip("/"),
+        "model": (cfg.get("model") or GLM_DEFAULT_MODEL).strip(),
+        "include_library": bool(cfg.get("include_library", True)),
+        "api_key": "",
+    }
+    api_key = (cfg.get("api_key") or "").strip()
+    if api_key:
+        stored["api_key"] = (zlib_anon._encrypt_password(api_key)
+                             if zlib_anon else api_key)
+    with open(GLM_CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(stored, f, indent=2)
+    if sys.platform != "win32":
+        try:
+            os.chmod(GLM_CONFIG_PATH, 0o600)
+        except OSError:
+            pass
+
+
+def clear_glm_config_key():
+    cfg = load_glm_config()
+    cfg["api_key"] = ""
+    save_glm_config(cfg)
+
+
+_GLM_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_user_library",
+            "description": (
+                "Return the list of books already in the user's local Library "
+                "and connected Kindle/Kobo so you can match their taste and "
+                "avoid recommending books they already own."
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_catalog",
+            "description": (
+                "Search the Z-Library catalog for real downloadable English "
+                "books matching a title, author, topic, or keyword query."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query"},
+                    "limit": {
+                        "type": "integer",
+                        "description": "Max books to return (1-10)",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "show_recommendations",
+            "description": (
+                "Display your final curated book recommendations inside the "
+                "app for the user to browse, open, and download."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "summary": {
+                        "type": "string",
+                        "description": "Short friendly overview of these picks (1-2 sentences).",
+                    },
+                    "books": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string"},
+                                "author": {"type": "string"},
+                                "reason": {
+                                    "type": "string",
+                                    "description": "One concise sentence on why this book fits.",
+                                },
+                            },
+                            "required": ["title", "author", "reason"],
+                        },
+                    },
+                },
+                "required": ["summary", "books"],
+            },
+        },
+    },
+]
+
+
+def _glm_chat_completion(cfg, messages, tools=None, timeout=60):
+    """Call an OpenAI-compatible GLM Coding Plan chat completions endpoint
+    strictly over HTTPS using stdlib urllib."""
+    api_key = (cfg.get("api_key") or "").strip()
+    if not api_key:
+        raise ValueError("No GLM API key configured. Add one in Settings.")
+    base_url = (cfg.get("base_url") or GLM_DEFAULT_BASE_URL).strip().rstrip("/")
+    _require_https_url(base_url)
+    endpoint = (base_url if base_url.endswith("/chat/completions")
+                else f"{base_url}/chat/completions")
+    payload = {
+        "model": (cfg.get("model") or GLM_DEFAULT_MODEL).strip(),
+        "messages": messages,
+        "temperature": 0.7,
+    }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": UA,
+        },
+    )
+    try:
+        with _https_urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", "replace")[:400]
+        except Exception:
+            pass
+        detail = err_body
+        try:
+            parsed = json.loads(err_body)
+            em = parsed.get("error") or parsed
+            if isinstance(em, dict) and em.get("message"):
+                detail = em["message"]
+        except Exception:
+            pass
+        raise RuntimeError(f"GLM API error (HTTP {e.code}): {detail or e.reason}")
+    data = json.loads(raw)
+    if isinstance(data, dict) and data.get("error"):
+        em = data["error"]
+        msg = em.get("message") if isinstance(em, dict) else str(em)
+        raise RuntimeError(f"GLM API error: {msg}")
+    return data
+
+
+def _extract_glm_json_recs(text):
+    """Parse fallback JSON recommendations if GLM replies with text instead of
+    calling show_recommendations."""
+    if not text:
+        return None
+    cands = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S | re.I)
+    cands.append(text)
+    for blob in cands:
+        st = blob.find("{")
+        en = blob.rfind("}")
+        if st < 0 or en <= st:
+            continue
+        try:
+            obj = json.loads(blob[st:en + 1])
+        except Exception:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("books"), list):
+            return obj
+    return None
+
+
+def glm_recommend_books(cfg, prompt, get_library_fn, search_catalog_fn,
+                        on_status=None, max_turns=6):
+    """Run an in-app tool-calling loop with GLM 5.1 so it can inspect the
+    user's library, search Z-Library, and return structured book picks."""
+    include_lib = bool(cfg.get("include_library", True))
+    sys_parts = [
+        "You are an expert book recommender built into Z-Library Browser.",
+        "Always recommend real, well-known or verifiable English books.",
+    ]
+    if include_lib:
+        sys_parts.append(
+            "When helpful (or when asked about the user's taste or library), "
+            "call get_user_library to see books they already own and avoid "
+            "recommending duplicates.")
+    sys_parts.append(
+        "Use search_catalog to verify candidate books exist in Z-Library. "
+        "When ready, call show_recommendations with 4 to 8 books, a concise "
+        "1-2 sentence summary, and a crisp one-sentence reason for each book. "
+        "If tools are unavailable, reply with pure JSON matching "
+        '{"summary": "...", "books": [{"title": "...", "author": "...", "reason": "..."}]}.'
+    )
+    messages = [
+        {"role": "system", "content": " ".join(sys_parts)},
+        {"role": "user", "content": prompt.strip()},
+    ]
+    tools = list(_GLM_TOOLS) if include_lib else [
+        t for t in _GLM_TOOLS if t["function"]["name"] != "get_user_library"
+    ]
+    catalog_cache = {}
+    final_recs = None
+    last_text = ""
+
+    use_tools = True
+    for _turn in range(max_turns):
+        try:
+            resp = _glm_chat_completion(
+                cfg, messages, tools=tools if use_tools else None)
+        except RuntimeError as ex:
+            if use_tools and ("tool" in str(ex).lower()
+                              or "function" in str(ex).lower()):
+                use_tools = False
+                resp = _glm_chat_completion(cfg, messages, tools=None)
+            else:
+                raise
+        choices = (resp or {}).get("choices") or []
+        if not choices:
+            break
+        msg = choices[0].get("message") or {}
+        content = msg.get("content") or ""
+        if content:
+            last_text = content
+        tcalls = msg.get("tool_calls") or []
+        if not tcalls:
+            parsed = _extract_glm_json_recs(content)
+            if parsed:
+                final_recs = parsed
+            break
+        messages.append({
+            "role": "assistant",
+            "content": content or None,
+            "tool_calls": tcalls,
+        })
+        for tc in tcalls:
+            fn = tc.get("function") or {}
+            name = fn.get("name") or ""
+            raw_args = fn.get("arguments") or "{}"
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+            except Exception:
+                args = {}
+            call_id = tc.get("id") or f"call_{name}"
+            if name == "get_user_library":
+                if on_status:
+                    on_status("Checking your library & device…")
+                res = get_library_fn() if include_lib else []
+                tool_out = json.dumps({"owned_books": res}, ensure_ascii=False)
+            elif name == "search_catalog":
+                q = (args.get("query") or "").strip()
+                lim = max(1, min(10, int(args.get("limit") or 6)))
+                if on_status:
+                    on_status(f"Searching Z-Library for “{q}”…")
+                hits = search_catalog_fn(q, lim) if q else []
+                for h in hits:
+                    k = f"{(h.get('title') or '').lower()}|{(h.get('author') or '').lower()}"
+                    catalog_cache[k] = h
+                tool_out = json.dumps({
+                    "results": [
+                        {
+                            "title": h.get("title", ""),
+                            "author": h.get("author", ""),
+                            "year": h.get("year", ""),
+                            "extension": h.get("extension", ""),
+                        }
+                        for h in hits
+                    ]
+                }, ensure_ascii=False)
+            elif name == "show_recommendations":
+                final_recs = {
+                    "summary": (args.get("summary") or "").strip(),
+                    "books": list(args.get("books") or []),
+                }
+                tool_out = json.dumps({"status": "displayed"})
+            else:
+                tool_out = json.dumps({"error": f"Unknown tool: {name}"})
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": tool_out,
+            })
+        if final_recs is not None:
+            break
+
+    if final_recs is None:
+        final_recs = _extract_glm_json_recs(last_text)
+    if not final_recs or not final_recs.get("books"):
+        raise RuntimeError(
+            last_text.strip()[:300]
+            or "GLM did not return any book recommendations.")
+    clean_books = []
+    for item in final_recs.get("books") or []:
+        if not isinstance(item, dict):
+            continue
+        t = (item.get("title") or "").strip()
+        if not t:
+            continue
+        clean_books.append({
+            "title": t,
+            "author": (item.get("author") or "").strip(),
+            "reason": (item.get("reason") or "").strip(),
+        })
+    return {
+        "summary": (final_recs.get("summary") or "").strip(),
+        "books": clean_books,
+        "catalog_cache": catalog_cache,
+    }
+
+
 def zlib_login(domain, email, password):
     """Sign in to a Z-Library mirror via /eapi/user/login (falling back to
     /rpc.php) and return {'email', 'remix_userid', 'remix_userkey', 'limit'}."""
@@ -5028,6 +5379,22 @@ def icon_photo(kind, color):
                       outline=c, width=lw)
             d.line([(11.2 * k, 11.2 * k), (15.5 * k, 15.5 * k)],
                    fill=c, width=lw)
+        elif kind == "ai":
+            # Crisp 4-point sparkle star + tiny secondary spark
+            cx, cy = 8.2 * k, 9.6 * k
+            d.polygon([
+                (cx, cy - 6.8 * k), (cx + 1.9 * k, cy - 1.9 * k),
+                (cx + 6.8 * k, cy), (cx + 1.9 * k, cy + 1.9 * k),
+                (cx, cy + 6.8 * k), (cx - 1.9 * k, cy + 1.9 * k),
+                (cx - 6.8 * k, cy), (cx - 1.9 * k, cy - 1.9 * k),
+            ], fill=c)
+            sx, sy = 14.2 * k, 3.6 * k
+            d.polygon([
+                (sx, sy - 2.3 * k), (sx + 0.7 * k, sy - 0.7 * k),
+                (sx + 2.3 * k, sy), (sx + 0.7 * k, sy + 0.7 * k),
+                (sx, sy + 2.3 * k), (sx - 0.7 * k, sy + 0.7 * k),
+                (sx - 2.3 * k, sy), (sx - 0.7 * k, sy - 0.7 * k),
+            ], fill=c)
         elif kind == "gear":
             # Solid balanced 8-tooth gear matching home & library icon weight
             cx, cy = 9.0 * k, 9.0 * k
@@ -5127,6 +5494,13 @@ class App:
             self.session.domain = saved_mirror
         apply_theme(prefs.get("theme", "library"))
         self.show_kindle_email = bool(prefs.get("show_kindle_email", False))
+        self.glm_enabled = bool(prefs.get("glm_enabled", False))
+        self._glm_busy = False
+        self._glm_seq = 0
+        self._glm_summary = ""
+        self._glm_prompt_text = ""
+        self._glm_books = []
+        self._glm_reasons = []
         kf = (prefs.get("kindle_usb_format") or "kfx").lower()
         self.kindle_usb_format = kf if kf in ("kfx", "azw3") else "kfx"
         self.calibre_auto_add = bool(prefs.get("calibre_auto_add", False))
@@ -5390,10 +5764,13 @@ class App:
                      fill="x", padx=px(20), pady=(px(18), px(6)))
 
         self._nav = {}
-        for nid, kind, label in (("home", "home", "Home"),
-                                 ("library", "library", "Library"),
-                                 ("device", "device", "Device"),
-                                 ("settings", "gear", "Settings")):
+        nav_items = [("home", "home", "Home"),
+                     ("library", "library", "Library"),
+                     ("device", "device", "Device")]
+        if self.glm_enabled:
+            nav_items.append(("ai", "ai", "AI Picks"))
+        nav_items.append(("settings", "gear", "Settings"))
+        for nid, kind, label in nav_items:
             row = tk.Canvas(side, width=px(NAV_W), height=px(NAV_H), bg=SIDE,
                             highlightthickness=0, bd=0, cursor="hand2")
             row.pack(fill="x", padx=px(10), pady=px(2))
@@ -6498,6 +6875,7 @@ class App:
     def _reset_prefs(self):
         self.downloads_dir = DOWNLOADS_DIR
         self.show_kindle_email = False
+        self.glm_enabled = False
         self.kindle_usb_format = "kfx"
         self.calibre_auto_add = False
         self.calibre_auto_sync = False
@@ -6713,6 +7091,7 @@ class App:
                            "mirror": self.session.domain,
                            "custom_mirrors": self.custom_mirrors,
                            "show_kindle_email": self.show_kindle_email,
+                           "glm_enabled": self.glm_enabled,
                            "kindle_usb_format": self.kindle_usb_format,
                            "calibre_auto_add": self.calibre_auto_add,
                            "calibre_auto_sync": self.calibre_auto_sync,
@@ -6794,6 +7173,9 @@ class App:
             self._view_nav = "device"
             self.show_view("device")
             self.refresh_devices()
+        elif name == "ai" and self.glm_enabled:
+            self._view_nav = "ai"
+            self.show_view("ai")
         else:
             self._view_nav = "settings"
             self.show_view("settings")
@@ -6942,6 +7324,58 @@ class App:
         self._add_view_switcher(dctrl, "device").pack(side="left")
         self._dev_grid = tk.Frame(dv, bg=BG)
         self._dev_grid.pack(fill="x", padx=px(21), pady=(0, px(20)))
+
+        # ai picks (only visible when glm_enabled is turned on in Settings)
+        av = self._view_frame("ai")
+        ahead = tk.Frame(av, bg=BG)
+        ahead.pack(fill="x", padx=px(28), pady=(px(20), px(8)))
+        atop = tk.Frame(ahead, bg=BG)
+        atop.pack(fill="x")
+        tk.Label(atop, text="AI Picks", bg=BG, fg=FG,
+                 font="zf18b", anchor="w").pack(side="left")
+        Pill(atop, "Clear", self._glm_clear,
+             kind="secondary", height=28).cv.pack(side="right")
+        self._ai_sub_lbl = tk.Label(
+            ahead, text="Ask GLM-5.1 for book recommendations inside the app",
+            bg=BG, fg=FG2, font="zf11", anchor="w")
+        self._ai_sub_lbl.pack(fill="x", pady=(px(3), px(12)))
+        aprow = tk.Frame(ahead, bg=INPUT, highlightbackground=INPUT_BORDER,
+                         highlightthickness=1)
+        aprow.pack(fill="x", pady=(0, px(10)))
+        self._ai_prompt_var = tk.StringVar(value=self._glm_prompt_text)
+        self._ai_prompt_ent = tk.Entry(
+            aprow, textvariable=self._ai_prompt_var, bg=INPUT, fg=FG,
+            insertbackground=FG, relief="flat", bd=0, font="zf11")
+        self._ai_prompt_ent.pack(side="left", fill="x", expand=True,
+                                 padx=px(12), pady=px(9))
+        self._ai_prompt_ent.bind("<Return>", lambda _e: self._glm_ask())
+        self._ai_ask_pill = Pill(
+            aprow, "Ask GLM", self._glm_ask, kind="primary", height=32, bg=INPUT)
+        self._ai_ask_pill.cv.pack(side="right", padx=px(6), pady=px(4))
+        achips = tk.Frame(ahead, bg=BG)
+        achips.pack(fill="x", pady=(0, px(8)))
+        for i, (lbl, prompt) in enumerate((
+            ("Based on my library", "Recommend 6 books similar to the books in my library that I don't already own."),
+            ("Dark sci-fi", "Recommend 6 atmospheric, thought-provoking dark sci-fi novels."),
+            ("Fast-paced mystery", "Recommend 6 gripping, fast-paced mystery thrillers."),
+            ("Short classics", "Recommend 6 classic novels under 250 pages that are great reads."),
+        )):
+            Pill(achips, lbl, lambda p=prompt: self._glm_quick_ask(p),
+                 kind="secondary", height=28).cv.pack(
+                     side="left", padx=(0 if i == 0 else px(6), 0))
+        self._ai_status_lbl = tk.Label(
+            ahead, text="", bg=BG, fg=FG2, font="zf10", anchor="w")
+        self._ai_status_lbl.pack(fill="x", pady=(px(4), px(4)))
+        self._ai_summary_lbl = tk.Label(
+            ahead, text="", bg=BG, fg=FG, font="zf10", anchor="w",
+            justify="left", wraplength=px(760))
+        self._ai_summary_lbl.pack(fill="x", pady=(0, px(6)))
+        self._ai_grid = tk.Frame(av, bg=BG)
+        self._ai_grid.pack(fill="x", padx=px(21), pady=(0, px(12)))
+        self._ai_reasons = tk.Frame(av, bg=BG)
+        self._ai_reasons.pack(fill="x", padx=px(28), pady=(0, px(24)))
+        if self._glm_books or self._glm_summary or self._glm_reasons:
+            self._render_glm_results()
 
         # settings (capped comfortable reading width for cleaner form layout)
         sv = self._view_frame("settings")
@@ -7179,6 +7613,35 @@ class App:
                  text="KFX adds hyphenation & kerning; use AZW3 if a book acts up",
                  bg=CARD, fg=FG3, font="zf9").pack(
                      side="left", padx=(px(12), 0))
+
+        # AI Recommendations (GLM 5.1) — strictly opt-in; hidden everywhere unless On
+        gb = Panel(sw, px(136))
+        gb.pack(fill="x", pady=(0, px(14)))
+        ghead = tk.Frame(gb.inner, bg=CARD)
+        ghead.pack(fill="x", padx=px(10), pady=(px(10), px(4)))
+        tk.Label(ghead, text="AI Recommendations (GLM 5.1)", bg=CARD, fg=FG,
+                 font="zf12b", anchor="w").pack(side="left")
+        grow = tk.Frame(gb.inner, bg=CARD)
+        grow.pack(fill="x", padx=px(10), pady=(px(4), px(6)))
+        self._glm_pills = {}
+        for i, (val, label) in enumerate(((False, "Off"), (True, "On"))):
+            pill = Pill(grow, label,
+                        lambda v=val: self._set_glm_enabled(v),
+                        kind="secondary", height=30, bg=CARD)
+            pill.cv.pack(side="left", padx=(0 if i == 0 else px(8), 0))
+            pill.set_active(self.glm_enabled == val)
+            self._glm_pills[val] = pill
+        Pill(grow, "Configure account…", self._open_glm_config_dialog,
+             kind="secondary", height=30, bg=CARD).cv.pack(
+                 side="left", padx=(px(12), 0))
+        tk.Label(grow,
+                 text="Hidden everywhere in the app when Off",
+                 bg=CARD, fg=FG3, font="zf9").pack(
+                     side="left", padx=(px(12), 0))
+        self._glm_acct_lbl = tk.Label(
+            gb.inner, text=self._glm_summary_text(), bg=CARD, fg=FG2,
+            font="zf9", anchor="w")
+        self._glm_acct_lbl.pack(fill="x", padx=px(10), pady=(px(2), px(10)))
 
         rb = Pill(sw, "Reset to defaults", self._reset_prefs,
                   kind="secondary", height=32)
@@ -8099,6 +8562,441 @@ class App:
                     "pct": ev.get("pct"),
                 }
             self._update_xfer_ui()
+        elif t == "glm_status":
+            if ev.get("seq") == self._glm_seq and hasattr(self, "_ai_status_lbl"):
+                self._ai_status_lbl.configure(
+                    text=ev.get("text", ""), fg=FG2)
+        elif t == "glm_result":
+            if ev.get("seq") == self._glm_seq:
+                self._glm_busy = False
+                self._glm_summary = ev.get("summary", "")
+                self._glm_books = ev.get("books", [])
+                self._glm_reasons = ev.get("reasons", [])
+                if hasattr(self, "_ai_status_lbl"):
+                    n = len(self._glm_books)
+                    self._ai_status_lbl.configure(
+                        text=f"Found {n} book{'s' if n != 1 else ''} in Z-Library"
+                        if n else "No matching Z-Library covers found — click a title below to search.",
+                        fg=FG2)
+                self._render_glm_results()
+        elif t == "glm_error":
+            if ev.get("seq") == self._glm_seq:
+                self._glm_busy = False
+                if hasattr(self, "_ai_status_lbl"):
+                    self._ai_status_lbl.configure(
+                        text=ev.get("text", "GLM request failed."), fg=RED)
+
+    # ------------------------------------------------------------ GLM AI picks
+
+    def _glm_summary_text(self):
+        cfg = load_glm_config()
+        if not cfg.get("api_key"):
+            return "Not configured — add your Z.ai or BigModel Coding Plan API key"
+        base = (cfg.get("base_url") or GLM_DEFAULT_BASE_URL).rstrip("/")
+        prov = ("Z.ai Global" if "api.z.ai" in base
+                else "BigModel CN" if "bigmodel.cn" in base
+                else urllib.parse.urlparse(base).netloc or base)
+        model = cfg.get("model") or GLM_DEFAULT_MODEL
+        return f"Configured · {model} · {prov}"
+
+    def _refresh_glm_summary(self):
+        lbl = getattr(self, "_glm_acct_lbl", None)
+        if lbl is not None and lbl.winfo_exists():
+            lbl.configure(text=self._glm_summary_text())
+
+    def _set_glm_enabled(self, on):
+        on = bool(on)
+        if on == self.glm_enabled:
+            return
+        self.glm_enabled = on
+        for val, pill in getattr(self, "_glm_pills", {}).items():
+            try:
+                pill.set_active(val == self.glm_enabled)
+            except tk.TclError:
+                pass
+        self._save_prefs()
+        if not on and self._view == "ai":
+            self._view_nav = "settings"
+        # Rebuild UI so the AI Picks sidebar item appears/disappears cleanly
+        self.root.after(0, self._rebuild_ui)
+
+    def _open_glm_config_dialog(self):
+        existing = getattr(self, "_glm_dlg", None)
+        if existing is not None and existing.winfo_exists():
+            existing.lift()
+            existing.focus_force()
+            return
+        cfg = load_glm_config()
+        dlg = tk.Toplevel(self.root)
+        self._glm_dlg = dlg
+        dlg.title("GLM Coding Plan Account")
+        dlg.configure(bg=BG)
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        dlg.withdraw()
+
+        wrap = tk.Frame(dlg, bg=BG)
+        wrap.pack(fill="both", expand=True, padx=px(24), pady=px(18))
+
+        tk.Label(wrap, text="GLM Coding Plan (5.1)", bg=BG, fg=FG,
+                 font="zf17b", anchor="w").pack(fill="x")
+        tk.Label(
+            wrap,
+            text="Connect your Z.ai or BigModel Coding Plan API key for in-app "
+                 "book recommendations.",
+            bg=BG, fg=FG2, font="zf10", anchor="w", wraplength=px(480),
+            justify="left").pack(fill="x", pady=(px(3), px(12)))
+
+        # Provider preset buttons
+        tk.Label(wrap, text="Provider", bg=BG, fg=FG, font="zf10b",
+                 anchor="w").pack(fill="x", pady=(px(2), px(4)))
+        prow = tk.Frame(wrap, bg=BG)
+        prow.pack(fill="x", pady=(0, px(8)))
+        v_base = tk.StringVar(value=cfg.get("base_url") or GLM_DEFAULT_BASE_URL)
+        preset_pills = {}
+
+        def pick_preset(key):
+            _, url = GLM_PRESETS[key]
+            v_base.set(url)
+            for k, p in preset_pills.items():
+                p.set_active(k == key)
+
+        cur_base = (cfg.get("base_url") or GLM_DEFAULT_BASE_URL).rstrip("/")
+        for i, (key, (label, url)) in enumerate(GLM_PRESETS.items()):
+            pill = Pill(prow, label, lambda k=key: pick_preset(k),
+                        kind="secondary", height=28)
+            pill.cv.pack(side="left", padx=(0 if i == 0 else px(8), 0))
+            pill.set_active(cur_base == url.rstrip("/"))
+            preset_pills[key] = pill
+
+        def make_field(label_text, var, hint="", secret=False):
+            tk.Label(wrap, text=label_text, bg=BG, fg=FG, font="zf10b",
+                     anchor="w").pack(fill="x", pady=(px(6), px(3)))
+            row = tk.Frame(wrap, bg=INPUT, highlightbackground=INPUT_BORDER,
+                           highlightthickness=1)
+            row.pack(fill="x")
+            ent = tk.Entry(row, textvariable=var, bg=INPUT, fg=FG,
+                           insertbackground=FG, relief="flat", bd=0,
+                           font="zf10", show="•" if secret else "")
+            ent.pack(side="left", fill="x", expand=True,
+                     padx=px(10), pady=px(6))
+            if secret:
+                shown = [False]
+
+                def toggle():
+                    shown[0] = not shown[0]
+                    ent.configure(show="" if shown[0] else "•")
+                    tbtn.configure(text="Hide" if shown[0] else "Show")
+
+                tbtn = tk.Label(row, text="Show", bg=INPUT, fg=ACCENT_LINK,
+                                font="zf9b", cursor="hand2", padx=px(10))
+                tbtn.pack(side="right")
+                tbtn.bind("<Button-1>", lambda _e: toggle())
+            if hint:
+                tk.Label(wrap, text=hint, bg=BG, fg=FG3, font="zf9",
+                         anchor="w").pack(fill="x", pady=(px(2), 0))
+            return ent
+
+        has_key = bool(cfg.get("api_key"))
+        v_key = tk.StringVar(value="")
+        e_key = make_field(
+            "Coding Plan API Key", v_key,
+            hint=("Leave blank to keep your saved key, or paste a new one"
+                  if has_key else "Stored encrypted on Windows / chmod 600 on macOS"),
+            secret=True)
+        v_model = tk.StringVar(value=cfg.get("model") or GLM_DEFAULT_MODEL)
+        make_field("Model", v_model, hint="Default: glm-5.1")
+        make_field("API Base URL (HTTPS)", v_base,
+                   hint="OpenAI-compatible /coding/paas/v4 endpoint")
+
+        lib_state = {"on": bool(cfg.get("include_library", True))}
+        tk.Label(wrap, text="Share library & device titles with GLM", bg=BG,
+                 fg=FG, font="zf10b", anchor="w").pack(
+                     fill="x", pady=(px(10), px(4)))
+        lrow = tk.Frame(wrap, bg=BG)
+        lrow.pack(fill="x")
+        lib_pills = {}
+
+        def set_inc(val):
+            lib_state["on"] = bool(val)
+            for k, p in lib_pills.items():
+                p.set_active(k == lib_state["on"])
+
+        for i, (val, label) in enumerate(((True, "On"), (False, "Off"))):
+            p = Pill(lrow, label, lambda v=val: set_inc(v),
+                     kind="secondary", height=28)
+            p.cv.pack(side="left", padx=(0 if i == 0 else px(8), 0))
+            p.set_active(lib_state["on"] == val)
+            lib_pills[val] = p
+        tk.Label(lrow, text="Helps avoid recommending books you already own",
+                 bg=BG, fg=FG3, font="zf9").pack(side="left", padx=(px(10), 0))
+
+        status_lbl = tk.Label(wrap, text="", bg=BG, fg=FG2, font="zf9",
+                              anchor="w", wraplength=px(480), justify="left")
+        status_lbl.pack(fill="x", pady=(px(10), px(4)))
+
+        def collect_cfg():
+            base = v_base.get().strip().rstrip("/")
+            _require_https_url(base)
+            return {
+                "api_key": v_key.get().strip() or cfg.get("api_key", ""),
+                "base_url": base,
+                "model": v_model.get().strip() or GLM_DEFAULT_MODEL,
+                "include_library": lib_state["on"],
+            }
+
+        def test_conn():
+            try:
+                test_cfg = collect_cfg()
+                if not test_cfg["api_key"]:
+                    status_lbl.configure(text="Enter an API key first.", fg=RED)
+                    return
+            except Exception as ex:
+                status_lbl.configure(text=str(ex), fg=RED)
+                return
+            status_lbl.configure(text="Testing connection…", fg=FG2)
+
+            def work():
+                try:
+                    resp = _glm_chat_completion(
+                        test_cfg,
+                        [{"role": "user", "content": "Reply with OK only."}],
+                        timeout=25)
+                    txt = (((resp.get("choices") or [{}])[0].get("message") or {})
+                           .get("content") or "OK").strip()
+                    self.root.after(0, lambda: status_lbl.winfo_exists() and
+                                    status_lbl.configure(
+                                        text=f"Connected! ({test_cfg['model']} replied: {txt[:40]})",
+                                        fg=FG))
+                except Exception as ex:
+                    msg = str(ex)
+                    self.root.after(0, lambda m=msg: status_lbl.winfo_exists() and
+                                    status_lbl.configure(text=m, fg=RED))
+            threading.Thread(target=work, daemon=True).start()
+
+        def save_and_close():
+            try:
+                new_cfg = collect_cfg()
+            except Exception as ex:
+                status_lbl.configure(text=str(ex), fg=RED)
+                return
+            try:
+                save_glm_config(new_cfg)
+            except Exception as ex:
+                status_lbl.configure(text=f"Could not save: {ex}", fg=RED)
+                return
+            self._refresh_glm_summary()
+            dlg.destroy()
+
+        def clear_key():
+            clear_glm_config_key()
+            cfg["api_key"] = ""
+            v_key.set("")
+            self._refresh_glm_summary()
+            status_lbl.configure(text="Saved API key cleared.", fg=FG2)
+
+        btns = tk.Frame(wrap, bg=BG)
+        btns.pack(fill="x", pady=(px(10), 0))
+        Pill(btns, "Test connection", test_conn,
+             kind="secondary", height=32).cv.pack(side="left")
+        if has_key:
+            Pill(btns, "Clear key", clear_key,
+                 kind="secondary", height=32).cv.pack(
+                     side="left", padx=(px(8), 0))
+        Pill(btns, "Save", save_and_close,
+             kind="primary", height=32).cv.pack(side="right")
+        Pill(btns, "Cancel", dlg.destroy,
+             kind="secondary", height=32).cv.pack(
+                 side="right", padx=(0, px(8)))
+
+        dlg.update_idletasks()
+        w_px = max(px(540), dlg.winfo_reqwidth())
+        h_px = dlg.winfo_reqheight()
+        rx = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - w_px) // 2)
+        ry = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - h_px) // 2)
+        dlg.geometry(f"{w_px}x{h_px}+{rx}+{ry}")
+        dlg.deiconify()
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        dlg.grab_set()
+        e_key.focus_set()
+
+    def _glm_quick_ask(self, prompt):
+        if hasattr(self, "_ai_prompt_var"):
+            self._ai_prompt_var.set(prompt)
+        self._glm_ask()
+
+    def _glm_clear(self):
+        self._glm_seq += 1
+        self._glm_busy = False
+        self._glm_prompt_text = ""
+        self._glm_summary = ""
+        self._glm_books = []
+        self._glm_reasons = []
+        if hasattr(self, "_ai_prompt_var"):
+            self._ai_prompt_var.set("")
+        if hasattr(self, "_ai_status_lbl"):
+            self._ai_status_lbl.configure(text="", fg=FG2)
+        self._render_glm_results()
+
+    def _glm_search_catalog(self, query, limit=6):
+        """In-app catalog lookup tool used by GLM 5.1 (and to resolve picks
+        into real clickable Z-Library book cards)."""
+        try:
+            url = (f"https://{self.session.domain}/s/?q="
+                   + urllib.parse.quote(query))
+            page_html = self.get_page(url)
+            books = parse_cards(page_html)
+            # Prefer EPUB results first
+            books.sort(key=lambda b: 0 if (b.get("extension") or "").lower() == "epub" else 1)
+            return books[:limit]
+        except Exception:
+            return []
+
+    def _glm_ask(self):
+        if not self.glm_enabled:
+            return
+        prompt = (self._ai_prompt_var.get()
+                  if hasattr(self, "_ai_prompt_var") else "").strip()
+        if not prompt:
+            return
+        cfg = load_glm_config()
+        if not cfg.get("api_key"):
+            self._ai_status_lbl.configure(
+                text="Configure your GLM Coding Plan API key in Settings first.",
+                fg=RED)
+            self._open_glm_config_dialog()
+            return
+        self._glm_prompt_text = prompt
+        self._glm_seq += 1
+        seq = self._glm_seq
+        self._glm_busy = True
+        self._ai_status_lbl.configure(text="Asking GLM-5.1…", fg=FG2)
+        self._ai_summary_lbl.configure(text="")
+        for w in self._ai_grid.winfo_children():
+            w.destroy()
+        for w in self._ai_reasons.winfo_children():
+            w.destroy()
+        owned_snapshot = list(self._local) + list(self._dev_books)
+
+        def get_owned():
+            seen = set()
+            out = []
+            for b in owned_snapshot:
+                t = (b.get("title") or "").strip()
+                a = (b.get("author") or "").strip()
+                if not t:
+                    continue
+                k = (t.lower(), a.lower())
+                if k in seen:
+                    continue
+                seen.add(k)
+                out.append({"title": t, "author": a})
+                if len(out) >= 250:
+                    break
+            return out
+
+        def work():
+            try:
+                res = glm_recommend_books(
+                    cfg, prompt, get_owned, self._glm_search_catalog,
+                    on_status=lambda msg: self.post(
+                        {"t": "glm_status", "seq": seq, "text": msg}))
+                cache = res.get("catalog_cache") or {}
+                resolved = []
+                reasons = []
+                seen_href = set()
+                for rec in res["books"]:
+                    rt = rec["title"]
+                    ra = rec["author"]
+                    rr = rec["reason"]
+                    self.post({"t": "glm_status", "seq": seq,
+                               "text": f"Finding “{rt}” in Z-Library…"})
+                    # 1. Try cached result from GLM's own search_catalog call
+                    match = cache.get(f"{rt.lower()}|{ra.lower()}")
+                    if not match:
+                        nt = rt.lower()
+                        for ck, cv in cache.items():
+                            ct = (cv.get("title") or "").lower()
+                            if nt and (nt == ct or nt in ct):
+                                match = cv
+                                break
+                    # 2. Live Z-Library search fallback
+                    if not match:
+                        hits = self._glm_search_catalog(
+                            f"{rt} {ra}".strip(), limit=4)
+                        if hits:
+                            nt = rt.lower()
+                            na = ra.lower()
+                            best = None
+                            for h in hits:
+                                ht = (h.get("title") or "").lower()
+                                ha = (h.get("author") or "").lower()
+                                sc = (3 if nt in ht else 0) + (
+                                    2 if na and na in ha else 0) + (
+                                    1 if (h.get("extension") or "").lower() == "epub" else 0)
+                                if best is None or sc > best[0]:
+                                    best = (sc, h)
+                            match = best[1] if best else hits[0]
+                    if match and match.get("href") not in seen_href:
+                        seen_href.add(match.get("href"))
+                        resolved.append(match)
+                    reasons.append({
+                        "title": rt, "author": ra, "reason": rr,
+                        "book": match,
+                    })
+                self.post({
+                    "t": "glm_result", "seq": seq,
+                    "summary": res.get("summary", ""),
+                    "books": resolved,
+                    "reasons": reasons,
+                })
+            except Exception as ex:
+                self.post({"t": "glm_error", "seq": seq, "text": str(ex)})
+
+        self.run(work)
+
+    def _render_glm_results(self):
+        if not hasattr(self, "_ai_grid"):
+            return
+        self._ai_summary_lbl.configure(text=self._glm_summary or "")
+        for w in self._ai_grid.winfo_children():
+            w.destroy()
+        for w in self._ai_reasons.winfo_children():
+            w.destroy()
+        if self._glm_books:
+            self._render_grid(self._ai_grid, self._glm_books, "search")
+        if self._glm_reasons:
+            tk.Label(self._ai_reasons, text="Why GLM picked these",
+                     bg=BG, fg=FG, font="zf12b", anchor="w").pack(
+                         fill="x", pady=(px(6), px(6)))
+            for r in self._glm_reasons:
+                card = tk.Frame(self._ai_reasons, bg=CARD,
+                                highlightbackground=CARD_BORDER,
+                                highlightthickness=1)
+                card.pack(fill="x", pady=(0, px(6)))
+                inner = tk.Frame(card, bg=CARD)
+                inner.pack(fill="x", padx=px(12), pady=px(8))
+                top_r = tk.Frame(inner, bg=CARD)
+                top_r.pack(fill="x")
+                title_lbl = f"{r['title']}"
+                if r.get("author"):
+                    title_lbl += f" — {r['author']}"
+                tk.Label(top_r, text=title_lbl, bg=CARD, fg=FG,
+                         font="zf10b", anchor="w").pack(side="left")
+                if r.get("book"):
+                    Pill(top_r, "Open",
+                         lambda b=r["book"]: self.open_detail(b),
+                         kind="secondary", height=26, bg=CARD).cv.pack(side="right")
+                else:
+                    Pill(top_r, "Search",
+                         lambda q=f"{r['title']} {r.get('author', '')}".strip(): (
+                             self.show_home(), self.do_search(1, q=q)),
+                         kind="secondary", height=26, bg=CARD).cv.pack(side="right")
+                if r.get("reason"):
+                    tk.Label(inner, text=r["reason"], bg=CARD, fg=FG2,
+                             font="zf9", anchor="w", justify="left",
+                             wraplength=px(700)).pack(
+                                 fill="x", pady=(px(2), 0))
 
     # ------------------------------------------------------------ search
 
