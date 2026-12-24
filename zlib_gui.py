@@ -13,7 +13,9 @@ Requires: Python 3.9+ with tkinter and Pillow  (pip install pillow)
 Run:      python zlib_gui.py     (Windows: double-click "Z-Library GUI.bat")
 Build:    build_windows.bat / build_mac.sh  (PyInstaller, see README)
 """
+from collections import OrderedDict
 import concurrent.futures
+import http.client
 import hashlib
 import html
 import io
@@ -3919,6 +3921,9 @@ def set_custom_cover(path, size, img_bytes):
     cur["cover_file"] = cf
     data[k] = cur
     _save_book_overrides(data)
+    with _COVER_CACHE_LOCK:
+        for ck in [k_ for k_ in _COVER_IMG_CACHE if isinstance(k_[0], str) and path in k_[0]]:
+            _COVER_IMG_CACHE.pop(ck, None)
 
 
 def clear_custom_cover(path, size=None):
@@ -3935,6 +3940,9 @@ def clear_custom_cover(path, size=None):
                 os.remove(full)
         except OSError:
             pass
+    with _COVER_CACHE_LOCK:
+        for ck in [k_ for k_ in _COVER_IMG_CACHE if isinstance(k_[0], str) and path in k_[0]]:
+            _COVER_IMG_CACHE.pop(ck, None)
     if cur:
         data[k] = cur
     else:
@@ -4047,8 +4055,14 @@ def _openlibrary_search_covers_stream(query, on_ids, max_covers=24):
     return total
 
 
+_BOOK_META_CACHE = {}
+_BOOK_META_CACHE_LOCK = threading.Lock()
+
+
 def list_books(root, limit=5000, device_kind=None):
     """Collect book files under root, extracting titles/authors where possible.
+    Caches (title, author) by (path, size, mtime) so revisiting Library/Device
+    or refreshing after deleting one book does not re-parse every file over USB.
     For Kindle devices, scans only <root>/documents/ (where Kindle stores user
     books) and excludes .txt / dictionary files structurally."""
     scan_root = root
@@ -4076,7 +4090,17 @@ def list_books(root, limit=5000, device_kind=None):
                 mtime = st.st_mtime
             except OSError:
                 continue
-            title, author = book_meta(path, ext)
+            mkey = (os.path.normcase(path), size, int(mtime))
+            with _BOOK_META_CACHE_LOCK:
+                cached_meta = _BOOK_META_CACHE.get(mkey)
+            if cached_meta is not None:
+                title, author = cached_meta
+            else:
+                title, author = book_meta(path, ext)
+                with _BOOK_META_CACHE_LOCK:
+                    if len(_BOOK_META_CACHE) > 8000:
+                        _BOOK_META_CACHE.clear()
+                    _BOOK_META_CACHE[mkey] = (title, author)
             if title == "__SKIP__" or (title and _JUNK_FILE_RE.search(title)):
                 continue
             ovr = get_book_override(path, size)
@@ -4299,19 +4323,145 @@ def placeholder_photo(w, h, radius=None, book_style=False):
     return ImageTk.PhotoImage(img)
 
 
+_TLS_LOCAL = threading.local()
+_COVER_MASK_CACHE = {}
+_COVER_EDGE_CACHE = {}
+_COVER_IMG_CACHE = OrderedDict()
+_COVER_CACHE_LOCK = threading.Lock()
+
+
+def _https_get_keepalive(url, headers=None, timeout=20, max_redirects=4):
+    """Fetch HTTPS URL bytes using a per-thread keep-alive HTTPSConnection
+    pool to avoid repeating TCP+TLS handshakes on every cover image."""
+    hdrs = dict(headers or {})
+    hdrs.setdefault("User-Agent", UA)
+    hdrs.setdefault("Connection", "keep-alive")
+    conns = getattr(_TLS_LOCAL, "https_conns", None)
+    if conns is None:
+        conns = {}
+        _TLS_LOCAL.https_conns = conns
+    cur = url
+    for _ in range(max_redirects + 1):
+        _require_https_url(cur)
+        pu = urllib.parse.urlparse(cur)
+        host = pu.hostname
+        port = pu.port or 443
+        target = (pu.path or "/") + (f"?{pu.query}" if pu.query else "")
+        ckey = (host, port)
+        last_err = None
+        for attempt in range(2):
+            conn = conns.get(ckey)
+            if conn is None:
+                ca = os.environ.get("SSL_CERT_FILE")
+                ctx = (ssl.create_default_context(cafile=ca)
+                       if ca and os.path.isfile(ca)
+                       else ssl.create_default_context())
+                conn = http.client.HTTPSConnection(
+                    host, port, timeout=timeout, context=ctx)
+                conns[ckey] = conn
+            try:
+                conn.request("GET", target, headers=hdrs)
+                resp = conn.getresponse()
+                body = resp.read()
+                status = resp.status
+                loc = resp.getheader("Location")
+                if status in (301, 302, 303, 307, 308) and loc:
+                    cur = urllib.parse.urljoin(cur, loc)
+                    last_err = None
+                    break
+                if status >= 400:
+                    raise urllib.error.HTTPError(
+                        cur, status, resp.reason, resp.headers, None)
+                return body
+            except (http.client.HTTPException, OSError, ssl.SSLError) as e:
+                last_err = e
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conns.pop(ckey, None)
+                if attempt == 0:
+                    continue
+                raise
+        if last_err is not None:
+            raise last_err
+    raise RuntimeError(f"Too many redirects fetching {url}")
+
+
+def _prepare_cover_canvas(data, w, h, rad, is_dark):
+    """Decode, thumbnail, round-mask, and composite a cover image off the UI
+    thread so Tkinter only runs PhotoImage() + configure()."""
+    img = Image.open(io.BytesIO(data)).convert("RGBA")
+    img.thumbnail((w, h), Image.LANCZOS)
+    iw, ih = img.width, img.height
+    ox, oy = (w - iw) // 2, (h - ih) // 2
+    canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    canvas.paste(img, (ox, oy), img)
+    mkey = (w, h, ox, oy, iw, ih, rad, bool(is_dark))
+    with _COVER_CACHE_LOCK:
+        mask = _COVER_MASK_CACHE.get(mkey)
+        edge = _COVER_EDGE_CACHE.get(mkey)
+    if mask is None or edge is None:
+        s = 2
+        m_hi = Image.new("L", (w * s, h * s), 0)
+        ImageDraw.Draw(m_hi).rounded_rectangle(
+            [ox * s, oy * s, (ox + iw) * s - 1, (oy + ih) * s - 1],
+            radius=rad * s, fill=255)
+        mask = m_hi.resize((w, h), Image.LANCZOS)
+        edge_hi = Image.new("RGBA", (w * s, h * s), (0, 0, 0, 0))
+        ec = (255, 255, 255, 26) if is_dark else (0, 0, 0, 22)
+        ImageDraw.Draw(edge_hi).rounded_rectangle(
+            [ox * s, oy * s, (ox + iw) * s - 1, (oy + ih) * s - 1],
+            radius=rad * s, outline=ec, width=max(1, s))
+        edge = edge_hi.resize((w, h), Image.LANCZOS)
+        with _COVER_CACHE_LOCK:
+            if len(_COVER_MASK_CACHE) > 256:
+                _COVER_MASK_CACHE.clear()
+                _COVER_EDGE_CACHE.clear()
+            _COVER_MASK_CACHE[mkey] = mask
+            _COVER_EDGE_CACHE[mkey] = edge
+    alpha = ImageChops.darker(canvas.getchannel("A"), mask)
+    canvas.putalpha(alpha)
+    return Image.alpha_composite(canvas, edge)
+
+
 class CoverLoader:
-    """Fetches cover images on a thread pool; delivers bytes to the UI thread
-    through the app's event queue."""
+    """Fetches and pre-renders cover images on a thread pool; delivers ready
+    PIL RGBA canvases to the UI thread through the app's event queue."""
 
     def __init__(self, post):
         self._post = post
-        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=12)
-        self._net_sem = threading.Semaphore(3)
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+        self._net_sem = threading.Semaphore(4)
         self._lib_index = []  # [(norm_title, norm_author, path, size)]
         try:
             os.makedirs(COVER_CACHE_DIR, exist_ok=True)
         except OSError:
             pass
+
+    def _emit_cover(self, key, data, cache_id=None):
+        if not data:
+            return
+        try:
+            w, h = key[-2], key[-1]
+            rad = px(8)
+            is_dark = bool(IS_DARK)
+            ckey = (cache_id or hashlib.sha1(data[:2048]).hexdigest(),
+                    w, h, rad, is_dark)
+            with _COVER_CACHE_LOCK:
+                canvas = _COVER_IMG_CACHE.get(ckey)
+                if canvas is not None:
+                    _COVER_IMG_CACHE.move_to_end(ckey)
+            if canvas is None:
+                canvas = _prepare_cover_canvas(data, w, h, rad, is_dark)
+                with _COVER_CACHE_LOCK:
+                    _COVER_IMG_CACHE[ckey] = canvas
+                    _COVER_IMG_CACHE.move_to_end(ckey)
+                    while len(_COVER_IMG_CACHE) > 240:
+                        _COVER_IMG_CACHE.popitem(last=False)
+            self._post({"t": "cover", "key": key, "img": canvas})
+        except Exception:
+            self._post({"t": "cover", "key": key, "data": data})
 
     @staticmethod
     def _norm_key(s):
@@ -4393,7 +4543,7 @@ class CoverLoader:
         if path:
             custom = get_custom_cover(path)
             if custom:
-                self._post({"t": "cover", "key": key, "data": custom})
+                self._emit_cover(key, custom, cache_id=f"cust:{path}")
                 return
         # 0b. Calibre sidecar cover.jpg in the same directory
         if path:
@@ -4403,7 +4553,7 @@ class CoverLoader:
                     with open(sidecar, "rb") as f:
                         data = f.read()
                     if data and len(data) > 512:
-                        self._post({"t": "cover", "key": key, "data": data})
+                        self._emit_cover(key, data, cache_id=f"sc:{sidecar}")
                         return
                 except OSError:
                     pass
@@ -4418,12 +4568,12 @@ class CoverLoader:
             emb = kfx_cover(path)
         if emb and len(emb) > 512:
             if not _is_greyscale_image(emb):
-                self._post({"t": "cover", "key": key, "data": emb})
+                self._emit_cover(key, emb, cache_id=f"emb:{path}")
                 return
             # Greyscale embedded cover (e.g. Kindle KFX): cross-reference
             # the user's Library / custom covers before falling back to greyscale
             lib_cov = self._find_library_colour_cover(title, author, exclude_path=path)
-            self._post({"t": "cover", "key": key, "data": lib_cov or emb})
+            self._emit_cover(key, lib_cov or emb, cache_id=f"libemb:{path}")
             return
         # 2. Kindle pre-rendered thumbnail: cross-reference Library colour cover
         #    if thumbnail is greyscale; otherwise show Kindle thumbnail as-is.
@@ -4434,14 +4584,14 @@ class CoverLoader:
                     lib_cov = self._find_library_colour_cover(
                         title, author, exclude_path=path)
                     if lib_cov:
-                        self._post({"t": "cover", "key": key, "data": lib_cov})
+                        self._emit_cover(key, lib_cov, cache_id=f"libkt:{path}")
                         return
-                self._post({"t": "cover", "key": key, "data": kt})
+                self._emit_cover(key, kt, cache_id=f"kt:{path}")
                 return
         # 3. Cross-reference Library / custom covers before online fallback
         lib_cov = self._find_library_colour_cover(title, author, exclude_path=path)
         if lib_cov:
-            self._post({"t": "cover", "key": key, "data": lib_cov})
+            self._emit_cover(key, lib_cov, cache_id=f"lib:{title}|{author}")
             return
         # 3. Only when NO local cover exists at all: check Open Library cache/API
         t = (title or "").strip()
@@ -4457,7 +4607,7 @@ class CoverLoader:
                 with open(cpath, "rb") as f:
                     data = f.read()
                 if data and len(data) > 512:
-                    self._post({"t": "cover", "key": key, "data": data})
+                    self._emit_cover(key, data, cache_id=cache_key)
                     return
             except OSError:
                 pass
@@ -4477,9 +4627,8 @@ class CoverLoader:
                 for params in ol_queries:
                     qurl = "https://openlibrary.org/search.json?" + \
                         urllib.parse.urlencode(params)
-                    req = urllib.request.Request(qurl, headers={"User-Agent": UA})
-                    with urllib.request.urlopen(req, timeout=12) as resp:
-                        obj = json.loads(resp.read().decode("utf-8", "replace"))
+                    raw_obj = _https_get_keepalive(qurl, timeout=12)
+                    obj = json.loads(raw_obj.decode("utf-8", "replace"))
                     for doc in (obj.get("docs") or []):
                         if doc.get("cover_i"):
                             cover_id = doc["cover_i"]
@@ -4489,9 +4638,7 @@ class CoverLoader:
                 if not cover_id:
                     return
                 img_url = f"https://covers.openlibrary.org/b/id/{cover_id}-M.jpg"
-                req2 = urllib.request.Request(img_url, headers={"User-Agent": UA})
-                with urllib.request.urlopen(req2, timeout=15) as resp2:
-                    data = resp2.read()
+                data = _https_get_keepalive(img_url, timeout=15)
                 if data and len(data) > 512:
                     if cpath:
                         try:
@@ -4499,7 +4646,7 @@ class CoverLoader:
                                 f.write(data)
                         except OSError:
                             pass
-                    self._post({"t": "cover", "key": key, "data": data})
+                    self._emit_cover(key, data, cache_id=cache_key)
             except Exception:
                 pass
 
@@ -4517,9 +4664,7 @@ class CoverLoader:
         if data is None:
             for cand in self._cover_variants(url):
                 try:
-                    req = urllib.request.Request(
-                        cand, headers={"User-Agent": UA})
-                    data = urllib.request.urlopen(req, timeout=30).read()
+                    data = _https_get_keepalive(cand, timeout=20)
                     break
                 except Exception:
                     continue
@@ -4530,7 +4675,7 @@ class CoverLoader:
                 f.write(data)
         except OSError:
             pass
-        self._post({"t": "cover", "key": key, "data": data})
+        self._emit_cover(key, data, cache_id=url)
 
     @staticmethod
     def _cover_variants(url):
@@ -4544,10 +4689,10 @@ class CoverLoader:
 
 # ---------------------------------------------------------------- widgets
 
-_ROUNDED_CACHE = {}
+_ROUNDED_CACHE = OrderedDict()
 
 
-def _supersample(draw_fn, w, h, s=4):
+def _supersample(draw_fn, w, h, s=2):
     """Draw at s* resolution, downscale with Lanczos — crisp anti-aliased
     edges for Tk identically on Windows and macOS."""
     img = Image.new("RGBA", (max(1, w * s), max(1, h * s)), (0, 0, 0, 0))
@@ -4556,12 +4701,13 @@ def _supersample(draw_fn, w, h, s=4):
 
 
 def rounded_photo(w, h, fill, outline=None, radius=None, line=1):
-    """Cached anti-aliased rounded rectangle as a PhotoImage."""
+    """Cached anti-aliased rounded rectangle as a PhotoImage (LRU)."""
     radius = h / 2 if radius is None else radius
     lw = max(1, float(line))
     key = (int(w), int(h), fill, outline, round(float(radius), 1), round(lw, 2))
     cached = _ROUNDED_CACHE.get(key)
     if cached is not None:
+        _ROUNDED_CACHE.move_to_end(key)
         return cached
     fc = ImageColor.getrgb(fill)
     oc = ImageColor.getrgb(outline) if outline else None
@@ -4574,9 +4720,10 @@ def rounded_photo(w, h, fill, outline=None, radius=None, line=1):
         d.rounded_rectangle(box, radius=rad, fill=fc, outline=oc,
                             width=max(1, int(round(lw * s))) if oc else 0)
     photo = ImageTk.PhotoImage(_supersample(draw, w, h))
-    if len(_ROUNDED_CACHE) > 384:
-        _ROUNDED_CACHE.clear()
     _ROUNDED_CACHE[key] = photo
+    _ROUNDED_CACHE.move_to_end(key)
+    while len(_ROUNDED_CACHE) > 512:
+        _ROUNDED_CACHE.popitem(last=False)
     return photo
 
 
@@ -4590,6 +4737,7 @@ def card_photo(w, h, fill, outline, radius, line=1.0, shadow_y=1,
            int(pad), int(lift))
     cached = _ROUNDED_CACHE.get(key)
     if cached is not None:
+        _ROUNDED_CACHE.move_to_end(key)
         return cached
     s = 2
     cw, ch = max(1, int(w)), max(1, int(h))
@@ -4626,9 +4774,10 @@ def card_photo(w, h, fill, outline, radius, line=1.0, shadow_y=1,
     base = Image.alpha_composite(base, fg)
 
     photo = ImageTk.PhotoImage(base)
-    if len(_ROUNDED_CACHE) > 384:
-        _ROUNDED_CACHE.clear()
     _ROUNDED_CACHE[key] = photo
+    _ROUNDED_CACHE.move_to_end(key)
+    while len(_ROUNDED_CACHE) > 512:
+        _ROUNDED_CACHE.popitem(last=False)
     return photo
 
 
@@ -8428,38 +8577,14 @@ class App:
             if not alive:
                 del self._cover_widgets[k]
 
-    def _show_cover(self, key, data):
+    def _show_cover(self, key, data=None, img=None):
         widget = self._cover_widgets.get(key)
-        if widget is None or not data:
+        if widget is None or (img is None and not data):
             return
         w, h = key[-2], key[-1]
         try:
-            img = Image.open(io.BytesIO(data)).convert("RGBA")
-            img.thumbnail((w, h), Image.LANCZOS)
-            iw, ih = img.width, img.height
-            ox, oy = (w - iw) // 2, (h - ih) // 2
-            canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-            canvas.paste(img, (ox, oy), img)
-            # Anti-aliased rounded mask on the actual cover bounds (intersected
-            # with existing alpha so letterbox areas stay transparent instead
-            # of turning into solid black bars).
-            s = 2
-            rad = px(8)
-            m_hi = Image.new("L", (w * s, h * s), 0)
-            ImageDraw.Draw(m_hi).rounded_rectangle(
-                [ox * s, oy * s, (ox + iw) * s - 1, (oy + ih) * s - 1],
-                radius=rad * s, fill=255)
-            mask = m_hi.resize((w, h), Image.LANCZOS)
-            alpha = ImageChops.darker(canvas.getchannel("A"), mask)
-            canvas.putalpha(alpha)
-            # Subtle hairline inner edge so white/light covers read cleanly
-            edge = Image.new("RGBA", (w * s, h * s), (0, 0, 0, 0))
-            ec = (255, 255, 255, 26) if IS_DARK else (0, 0, 0, 22)
-            ImageDraw.Draw(edge).rounded_rectangle(
-                [ox * s, oy * s, (ox + iw) * s - 1, (oy + ih) * s - 1],
-                radius=rad * s, outline=ec, width=max(1, s))
-            edge = edge.resize((w, h), Image.LANCZOS)
-            canvas = Image.alpha_composite(canvas, edge)
+            canvas = img if img is not None else _prepare_cover_canvas(
+                data, w, h, px(8), bool(IS_DARK))
             photo = ImageTk.PhotoImage(canvas)
             widget.configure(image=photo)
             # Hide centered EPUB placeholder label once real cover arrives
@@ -8477,13 +8602,16 @@ class App:
     # ------------------------------------------------------------ events
 
     def _drain(self):
+        processed = 0
         for _ in range(300):
             try:
                 ev = self._q.get_nowait()
             except queue.Empty:
                 break
             self._dispatch(ev)
-        self.root.after(60, self._drain)
+            processed += 1
+        # Fast 60 Hz drain while actively loading, gentle idle poll otherwise
+        self.root.after(16 if processed else 40, self._drain)
 
     def _dispatch(self, ev):
         t = ev["t"]
@@ -8517,7 +8645,7 @@ class App:
             if ev.get("seq") is None or ev["seq"] == self._detail_seq:
                 self.render_detail(ev["info"], ev["book"])
         elif t == "cover":
-            self._show_cover(ev["key"], ev["data"])
+            self._show_cover(ev["key"], data=ev.get("data"), img=ev.get("img"))
         elif t == "devices":
             self._set_devices(ev["devices"])
         elif t == "usb_state":
@@ -11334,7 +11462,7 @@ class App:
             except Exception:
                 pass
         threading.Thread(target=work, daemon=True).start()
-        self.root.after(3000, self._poll_devices)
+        self.root.after(5000, self._poll_devices)
 
     def refresh_devices(self):
         self.set_status("Looking for connected devices...")

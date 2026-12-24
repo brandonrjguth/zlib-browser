@@ -9,6 +9,7 @@ python3 -m PyInstaller --noconfirm --onedir --windowed \
     --collect-binaries boko \
     --collect-data certifi \
     --hidden-import zlib_anon \
+    --exclude-module numpy \
     --name "Z-Library Browser" --icon icon.ico zlib_gui.py
 codesign --force --deep --sign - "dist/Z-Library Browser.app"
 echo "Built: dist/Z-Library Browser.app"
