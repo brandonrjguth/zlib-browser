@@ -3589,7 +3589,7 @@ def _extract_glm_json_recs(text):
 
 
 def glm_recommend_books(cfg, prompt, get_library_fn, search_catalog_fn,
-                        on_status=None, max_turns=6):
+                        on_status=None, max_turns=6, history=None):
     """Run an in-app tool-calling loop with GLM 5.1 so it can inspect the
     user's library, search Z-Library, and return structured book picks."""
     include_lib = bool(cfg.get("include_library", True))
@@ -3603,16 +3603,23 @@ def glm_recommend_books(cfg, prompt, get_library_fn, search_catalog_fn,
             "call get_user_library to see books they already own and avoid "
             "recommending duplicates.")
     sys_parts.append(
+        "If earlier conversation turns are provided, treat the new user "
+        "message as a follow-up — respect preferences/exclusions from prior "
+        "turns, handle references like '#2' or 'more like the first one', and "
+        "do not repeat previously recommended books unless asked. "
         "Use search_catalog to verify candidate books exist in Z-Library. "
         "When ready, call show_recommendations with 4 to 8 books, a concise "
         "1-2 sentence summary, and a crisp one-sentence reason for each book. "
         "If tools are unavailable, reply with pure JSON matching "
         '{"summary": "...", "books": [{"title": "...", "author": "...", "reason": "..."}]}.'
     )
-    messages = [
-        {"role": "system", "content": " ".join(sys_parts)},
-        {"role": "user", "content": prompt.strip()},
-    ]
+    messages = [{"role": "system", "content": " ".join(sys_parts)}]
+    for h in (history or [])[-12:]:
+        role = h.get("role")
+        content = h.get("content")
+        if role in ("user", "assistant") and content:
+            messages.append({"role": role, "content": content})
+    messages.append({"role": "user", "content": prompt.strip()})
     tools = list(_GLM_TOOLS) if include_lib else [
         t for t in _GLM_TOOLS if t["function"]["name"] != "get_user_library"
     ]
@@ -5501,6 +5508,7 @@ class App:
         self._glm_prompt_text = ""
         self._glm_books = []
         self._glm_reasons = []
+        self._glm_history = []
         kf = (prefs.get("kindle_usb_format") or "kfx").lower()
         self.kindle_usb_format = kf if kf in ("kfx", "azw3") else "kfx"
         self.calibre_auto_add = bool(prefs.get("calibre_auto_add", False))
@@ -7352,17 +7360,12 @@ class App:
         self._ai_ask_pill = Pill(
             aprow, "Ask GLM", self._glm_ask, kind="primary", height=32, bg=INPUT)
         self._ai_ask_pill.cv.pack(side="right", padx=px(6), pady=px(4))
-        achips = tk.Frame(ahead, bg=BG)
-        achips.pack(fill="x", pady=(0, px(8)))
-        for i, (lbl, prompt) in enumerate((
-            ("Based on my library", "Recommend 6 books similar to the books in my library that I don't already own."),
-            ("Dark sci-fi", "Recommend 6 atmospheric, thought-provoking dark sci-fi novels."),
-            ("Fast-paced mystery", "Recommend 6 gripping, fast-paced mystery thrillers."),
-            ("Short classics", "Recommend 6 classic novels under 250 pages that are great reads."),
-        )):
-            Pill(achips, lbl, lambda p=prompt: self._glm_quick_ask(p),
-                 kind="secondary", height=28).cv.pack(
-                     side="left", padx=(0 if i == 0 else px(6), 0))
+        self._ai_chips_frame = tk.Frame(ahead, bg=BG)
+        self._ai_chips_frame.pack(fill="x", pady=(0, px(8)))
+        self._ai_thread_lbl = tk.Label(
+            ahead, text="", bg=BG, fg=FG3, font="zf9", anchor="w")
+        self._ai_thread_lbl.pack(fill="x", pady=(0, px(2)))
+        self._render_glm_chips()
         self._ai_status_lbl = tk.Label(
             ahead, text="", bg=BG, fg=FG2, font="zf10", anchor="w")
         self._ai_status_lbl.pack(fill="x", pady=(px(4), px(4)))
@@ -8572,10 +8575,28 @@ class App:
                 self._glm_summary = ev.get("summary", "")
                 self._glm_books = ev.get("books", [])
                 self._glm_reasons = ev.get("reasons", [])
+                prompt_used = ev.get("prompt", "")
+                if prompt_used and self._glm_reasons:
+                    lines = []
+                    if self._glm_summary:
+                        lines.append(self._glm_summary)
+                    lines.append("Recommended:")
+                    for idx_r, r in enumerate(self._glm_reasons, 1):
+                        a_part = f" — {r['author']}" if r.get("author") else ""
+                        lines.append(f"{idx_r}. {r['title']}{a_part}")
+                    self._glm_history.append({"role": "user", "content": prompt_used})
+                    self._glm_history.append({"role": "assistant", "content": "\n".join(lines)})
+                    if len(self._glm_history) > 12:
+                        self._glm_history = self._glm_history[-12:]
+                    self._glm_prompt_text = ""
+                    if hasattr(self, "_ai_prompt_var"):
+                        self._ai_prompt_var.set("")
+                self._render_glm_chips()
                 if hasattr(self, "_ai_status_lbl"):
                     n = len(self._glm_books)
+                    total = len(self._glm_reasons)
                     self._ai_status_lbl.configure(
-                        text=f"Found {n} book{'s' if n != 1 else ''} in Z-Library"
+                        text=f"Matched {n} of {total} book{'s' if total != 1 else ''} in Z-Library"
                         if n else "No matching Z-Library covers found — click a title below to search.",
                         fg=FG2)
                 self._render_glm_results()
@@ -8825,6 +8846,39 @@ class App:
             self._ai_prompt_var.set(prompt)
         self._glm_ask()
 
+    def _render_glm_chips(self):
+        fr = getattr(self, "_ai_chips_frame", None)
+        if fr is None or not fr.winfo_exists():
+            return
+        for w in fr.winfo_children():
+            w.destroy()
+        turns = len(self._glm_history) // 2
+        if turns > 0:
+            chips = (
+                ("More like #1", "Give me 6 more books similar to #1, without repeating any previous recommendations."),
+                ("Different authors", "Keep the same vibe, but pick completely different authors and don't repeat previous books."),
+                ("Shorter reads", "Recommend shorter, tighter books (under 300 pages) with the same feel. Don't repeat previous books."),
+                ("Darker tone", "Make the next 6 picks a bit darker and more intense, without repeating previous books."),
+            )
+            lbl = getattr(self, "_ai_thread_lbl", None)
+            if lbl is not None and lbl.winfo_exists():
+                lbl.configure(
+                    text=f"Follow-up mode ({turns} turn{'s' if turns != 1 else ''} remembered) — ask to refine, or click Clear to start fresh.")
+        else:
+            chips = (
+                ("Based on my library", "Recommend 6 books similar to the books in my library that I don't already own."),
+                ("Dark sci-fi", "Recommend 6 atmospheric, thought-provoking dark sci-fi novels."),
+                ("Fast-paced mystery", "Recommend 6 gripping, fast-paced mystery thrillers."),
+                ("Short classics", "Recommend 6 classic novels under 250 pages that are great reads."),
+            )
+            lbl = getattr(self, "_ai_thread_lbl", None)
+            if lbl is not None and lbl.winfo_exists():
+                lbl.configure(text="")
+        for i, (clbl, cprompt) in enumerate(chips):
+            Pill(fr, clbl, lambda p=cprompt: self._glm_quick_ask(p),
+                 kind="secondary", height=28).cv.pack(
+                     side="left", padx=(0 if i == 0 else px(6), 0))
+
     def _glm_clear(self):
         self._glm_seq += 1
         self._glm_busy = False
@@ -8832,10 +8886,12 @@ class App:
         self._glm_summary = ""
         self._glm_books = []
         self._glm_reasons = []
+        self._glm_history = []
         if hasattr(self, "_ai_prompt_var"):
             self._ai_prompt_var.set("")
         if hasattr(self, "_ai_status_lbl"):
             self._ai_status_lbl.configure(text="", fg=FG2)
+        self._render_glm_chips()
         self._render_glm_results()
 
     def _glm_search_catalog(self, query, limit=6):
@@ -8878,6 +8934,7 @@ class App:
         for w in self._ai_reasons.winfo_children():
             w.destroy()
         owned_snapshot = list(self._local) + list(self._dev_books)
+        history_snapshot = list(self._glm_history)
 
         def get_owned():
             seen = set()
@@ -8901,7 +8958,8 @@ class App:
                 res = glm_recommend_books(
                     cfg, prompt, get_owned, self._glm_search_catalog,
                     on_status=lambda msg: self.post(
-                        {"t": "glm_status", "seq": seq, "text": msg}))
+                        {"t": "glm_status", "seq": seq, "text": msg}),
+                    history=history_snapshot)
                 cache = res.get("catalog_cache") or {}
                 resolved = []
                 reasons = []
@@ -8957,6 +9015,7 @@ class App:
                     })
                 self.post({
                     "t": "glm_result", "seq": seq,
+                    "prompt": prompt,
                     "summary": res.get("summary", ""),
                     "books": resolved,
                     "reasons": reasons,
