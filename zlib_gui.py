@@ -3591,46 +3591,62 @@ def _extract_glm_json_recs(text):
 
 
 def glm_recommend_books(cfg, prompt, get_library_fn, search_catalog_fn,
-                        on_status=None, max_turns=6, history=None):
-    """Run an in-app tool-calling loop with GLM 5.1 so it can inspect the
-    user's library, search Z-Library, and return structured book picks."""
+                        on_status=None, max_turns=4, history=None):
+    """Run a fast single-turn (or minimal multi-turn) structured call with
+    GLM 5.1. Pre-attaches the user's library directly in the system prompt
+    so we skip the wasted get_user_library round-trip and save API latency."""
     include_lib = bool(cfg.get("include_library", True))
     sys_parts = [
         "You are an expert book recommender built into Z-Library Browser.",
-        "Always recommend real, well-known or verifiable English books.",
+        "Always recommend real, well-known, widely available English books.",
     ]
-    if include_lib:
-        sys_parts.append(
-            "When helpful (or when asked about the user's taste or library), "
-            "call get_user_library to see books they already own and avoid "
-            "recommending duplicates.")
+    if include_lib and get_library_fn is not None:
+        owned = get_library_fn() or []
+        if owned:
+            owned_lines = []
+            for b in owned[:250]:
+                if isinstance(b, dict):
+                    t = (b.get("title") or "").strip()
+                    a = (b.get("author") or "").strip()
+                    if t:
+                        owned_lines.append(f"{t} — {a}" if a else t)
+                elif isinstance(b, str) and b.strip():
+                    owned_lines.append(b.strip())
+            if owned_lines:
+                sys_parts.append(
+                    "Books already in the user's library/device (use for taste "
+                    "and DO NOT recommend these unless asked):\n"
+                    + "\n".join(owned_lines))
     sys_parts.append(
         "If earlier conversation turns are provided, treat the new user "
         "message as a follow-up — respect preferences/exclusions from prior "
         "turns, handle references like '#2' or 'more like the first one', and "
         "do not repeat previously recommended books unless asked. "
-        "Use search_catalog to verify candidate books exist in Z-Library. "
-        "When ready, call show_recommendations with 4 to 8 books, a concise "
+        "Call show_recommendations immediately with 4 to 8 books, a concise "
         "1-2 sentence summary, and a crisp one-sentence reason for each book. "
+        "(The app will look up covers and download links automatically in parallel.) "
         "If tools are unavailable, reply with pure JSON matching "
         '{"summary": "...", "books": [{"title": "...", "author": "...", "reason": "..."}]}.'
     )
-    messages = [{"role": "system", "content": " ".join(sys_parts)}]
+    messages = [{"role": "system", "content": "\n\n".join(sys_parts)}]
     for h in (history or [])[-12:]:
         role = h.get("role")
         content = h.get("content")
         if role in ("user", "assistant") and content:
             messages.append({"role": role, "content": content})
     messages.append({"role": "user", "content": prompt.strip()})
-    tools = list(_GLM_TOOLS) if include_lib else [
-        t for t in _GLM_TOOLS if t["function"]["name"] != "get_user_library"
+    tools = [
+        t for t in _GLM_TOOLS
+        if t["function"]["name"] == "show_recommendations"
     ]
     catalog_cache = {}
     final_recs = None
     last_text = ""
 
     use_tools = True
-    for _turn in range(max_turns):
+    for turn in range(max_turns):
+        if on_status and turn > 0:
+            on_status("Finalizing recommendations…")
         try:
             resp = _glm_chat_completion(
                 cfg, messages, tools=tools if use_tools else None)
@@ -9093,16 +9109,15 @@ class App:
                         {"t": "glm_status", "seq": seq, "text": msg}),
                     history=history_snapshot)
                 cache = res.get("catalog_cache") or {}
-                resolved = []
-                reasons = []
-                seen_href = set()
-                for rec in res["books"]:
+                recs = res["books"]
+                total_recs = len(recs)
+                self.post({"t": "glm_status", "seq": seq,
+                           "text": f"Finding posters in Z-Library (0/{total_recs})…"})
+
+                def _resolve_one(rec):
                     rt = rec["title"]
                     ra = rec["author"]
                     rr = rec["reason"]
-                    self.post({"t": "glm_status", "seq": seq,
-                               "text": f"Finding “{rt}” in Z-Library…"})
-                    # 1. Try cached result from GLM's own search_catalog call
                     nt = rt.lower()
                     na = ra.lower()
                     match = cache.get(f"{nt}|{na}")
@@ -9119,7 +9134,6 @@ class App:
                             if nt and nt == ct:
                                 match = cv
                                 break
-                    # 2. Live Z-Library search fallback
                     if not match:
                         hits = self._glm_search_catalog(
                             f"{rt} {ra}".strip(), limit=6)
@@ -9138,13 +9152,34 @@ class App:
                                 if best is None or sc > best[0]:
                                     best = (sc, h)
                             match = best[1] if best else hits[0]
+                    return {"title": rt, "author": ra, "reason": rr, "book": match}
+
+                done_cnt = 0
+                ordered_reasons = [None] * total_recs
+                with concurrent.futures.ThreadPoolExecutor(
+                        max_workers=min(4, max(1, total_recs))) as ex:
+                    futs = {ex.submit(_resolve_one, rec): idx
+                            for idx, rec in enumerate(recs)}
+                    for fut in concurrent.futures.as_completed(futs):
+                        idx = futs[fut]
+                        ordered_reasons[idx] = fut.result()
+                        done_cnt += 1
+                        self.post({
+                            "t": "glm_status", "seq": seq,
+                            "text": f"Finding posters in Z-Library ({done_cnt}/{total_recs})…",
+                        })
+
+                resolved = []
+                reasons = []
+                seen_href = set()
+                for item in ordered_reasons:
+                    if not item:
+                        continue
+                    match = item.get("book")
                     if match and match.get("href") not in seen_href:
                         seen_href.add(match.get("href"))
                         resolved.append(match)
-                    reasons.append({
-                        "title": rt, "author": ra, "reason": rr,
-                        "book": match,
-                    })
+                    reasons.append(item)
                 self.post({
                     "t": "glm_result", "seq": seq,
                     "prompt": prompt,
