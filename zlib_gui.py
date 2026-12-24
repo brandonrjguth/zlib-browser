@@ -8049,9 +8049,13 @@ class App:
             self._dev_books = []
             self._render_grid(self._dev_grid, [], "device")
             self.set_status("Ready.", FG2)
+            if self._view == "ai" and self._glm_reasons:
+                self._render_glm_results()
             return
         self._dev_sel = 0
         self._select_device(0)
+        if self._view == "ai" and self._glm_reasons:
+            self._render_glm_results()
 
     def _select_device(self, idx):
         self._dev_sel = idx
@@ -9102,11 +9106,38 @@ class App:
                 why_hdr = tk.Label(info_col, text="Why it was chosen:",
                                    bg=CARD, fg=FG2, font="zf9b", anchor="w",
                                    cursor="hand2")
-                why_hdr.pack(fill="x", pady=(px(14), px(2)))
+                why_hdr.pack(fill="x", pady=(px(12), px(2)))
                 why_lbl = tk.Label(info_col, text=r["reason"], bg=CARD, fg=FG,
                                    font="zf10", anchor="w", justify="left",
                                    wraplength=px(580), cursor="hand2")
                 why_lbl.pack(fill="x")
+
+            # Action buttons row: Download EPUB, Add to Kobo/Kindle (if plugged in),
+            # and Email to Kindle (if enabled in Settings).
+            dl_book = book or {"title": r["title"], "author": r.get("author", "")}
+            dl_info = {
+                "title": r["title"],
+                "author": r.get("author", ""),
+                "cover": (book or {}).get("cover", ""),
+            }
+            btn_row = tk.Frame(info_col, bg=CARD)
+            btn_row.pack(fill="x", pady=(px(12), 0))
+            Pill(btn_row, "Download EPUB",
+                 lambda b=dl_book, inf=dl_info: self.download_smart(b, inf),
+                 kind="primary", height=30, bg=CARD).cv.pack(
+                     side="left", padx=(0, px(8)))
+            if self._devices:
+                dev = self._devices[self._dev_sel]
+                dlabel = f"Add to {dev['kind'].title()}"
+                Pill(btn_row, dlabel,
+                     lambda b=dl_book, inf=dl_info: self.add_to_device(b, inf),
+                     kind="secondary", height=30, bg=CARD).cv.pack(
+                         side="left", padx=(0, px(8)))
+            if self.show_kindle_email and book and book.get("href"):
+                self._add_kindle_send_controls(
+                    btn_row,
+                    lambda em, nm, b=book: self.send_email(b, em, nm),
+                    bg=CARD, height=30)
 
             click_targets = [card, row, poster, info_col, title_lbl]
             if author_lbl is not None:
@@ -9747,10 +9778,11 @@ class App:
 
         self.run(work)
 
-    def _add_kindle_send_controls(self, parent, on_send):
+    def _add_kindle_send_controls(self, parent, on_send, bg=None, height=34):
         """Render a themed Send to Kindle pill (or SplitPill 'Send to Kindle | ▾'
         where clicking anywhere opens the curved recipient menu when 2+
         Kindle recipients are configured)."""
+        pbg = BG if bg is None else bg
         try:
             cfg = zlib_anon.load_kindle_config() if zlib_anon else {}
         except Exception:
@@ -9759,7 +9791,7 @@ class App:
         if not recs:
             Pill(parent, "Email to Kindle (setup…)",
                  self._open_kindle_config_dialog,
-                 kind="secondary", height=34).cv.pack(
+                 kind="secondary", height=height, bg=pbg).cv.pack(
                      side="left", padx=(0, px(8)))
             return
         def_rec = next(
@@ -9768,7 +9800,7 @@ class App:
         if len(recs) == 1:
             Pill(parent, "Email to My Kindle",
                  lambda e=def_rec["email"]: on_send(e, "My"),
-                 kind="secondary", height=34).cv.pack(
+                 kind="secondary", height=height, bg=pbg).cv.pack(
                      side="left", padx=(0, px(8)))
             return
 
@@ -9799,7 +9831,7 @@ class App:
         sp = SplitPill(
             parent, "Email to Kindle",
             lambda: open_picker(sp.cv),
-            open_picker, height=34)
+            open_picker, height=height, bg=pbg)
         sp.cv.pack(side="left", padx=(0, px(8)))
 
     def send_email(self, book, recipient_email=None, recipient_name=None):
