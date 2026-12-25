@@ -144,11 +144,37 @@ CALIBRE_SYNC_PATH = os.path.join(APP_DIR, ".calibre_synced.json")
 BOOK_OVERRIDES_PATH = os.path.join(APP_DIR, ".book_overrides.json")
 GLM_CONFIG_PATH = os.path.join(APP_DIR, ".glm_config.json")
 GLM_PRESETS = {
-    "zai": ("Z.ai Global", "https://api.z.ai/api/coding/paas/v4"),
-    "bigmodel": ("BigModel CN", "https://open.bigmodel.cn/api/coding/paas/v4"),
+    "zai": ("Z.ai Global", "https://api.z.ai/api/coding/paas/v4", "glm-5.1", True),
+    "bigmodel": ("BigModel CN", "https://open.bigmodel.cn/api/coding/paas/v4", "glm-5.1", True),
+    "opencode": ("OpenCode Free", "https://opencode.ai/zen/v1", "big-pickle", False),
+    "openrouter": ("OpenRouter", "https://openrouter.ai/api/v1", "openrouter/free", True),
 }
 GLM_DEFAULT_BASE_URL = GLM_PRESETS["zai"][1]
-GLM_DEFAULT_MODEL = "glm-5.1"
+GLM_DEFAULT_MODEL = GLM_PRESETS["zai"][2]
+
+
+def _ai_provider_label(base_url):
+    b = (base_url or GLM_DEFAULT_BASE_URL).rstrip("/").lower()
+    if "api.z.ai" in b:
+        return "Z.ai Global"
+    if "bigmodel.cn" in b:
+        return "BigModel CN"
+    if "opencode.ai" in b:
+        return "OpenCode Free"
+    if "openrouter.ai" in b:
+        return "OpenRouter"
+    return urllib.parse.urlparse(b).netloc or base_url
+
+
+def _ai_needs_api_key(base_url):
+    return "opencode.ai" not in (base_url or "").lower()
+
+
+def _ai_is_configured(cfg):
+    base = (cfg or {}).get("base_url") or GLM_DEFAULT_BASE_URL
+    if not _ai_needs_api_key(base):
+        return True
+    return bool(((cfg or {}).get("api_key") or "").strip())
 ZLIB_ACCOUNT_PATH = os.path.join(
     os.path.expanduser("~"), ".config", "zlib-anon", "zlib_account.json")
 PAGE_TTL = 24 * 3600      # re-fetch a page after a day; before that, instant
@@ -3515,13 +3541,16 @@ _GLM_TOOLS = [
 
 
 def _glm_chat_completion(cfg, messages, tools=None, timeout=60):
-    """Call an OpenAI-compatible GLM Coding Plan chat completions endpoint
-    strictly over HTTPS using stdlib urllib."""
-    api_key = (cfg.get("api_key") or "").strip()
-    if not api_key:
-        raise ValueError("No GLM API key configured. Add one in Settings.")
+    """Call an OpenAI-compatible chat completions endpoint (Z.ai, BigModel,
+    OpenCode Zen Free, OpenRouter, or custom) strictly over HTTPS."""
     base_url = (cfg.get("base_url") or GLM_DEFAULT_BASE_URL).strip().rstrip("/")
     _require_https_url(base_url)
+    api_key = (cfg.get("api_key") or "").strip()
+    if not api_key:
+        if not _ai_needs_api_key(base_url):
+            api_key = "public"
+        else:
+            raise ValueError("No API key configured. Add one in Settings.")
     endpoint = (base_url if base_url.endswith("/chat/completions")
                 else f"{base_url}/chat/completions")
     payload = {
@@ -3533,15 +3562,18 @@ def _glm_chat_completion(cfg, messages, tools=None, timeout=60):
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
     body = json.dumps(payload).encode("utf-8")
+    hdrs = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": UA,
+    }
+    if "openrouter.ai" in base_url.lower():
+        hdrs["X-Title"] = "Z-Library Browser"
     req = urllib.request.Request(
         endpoint,
         data=body,
         method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-            "User-Agent": UA,
-        },
+        headers=hdrs,
     )
     try:
         with _https_urlopen(req, timeout=timeout) as resp:
@@ -7509,7 +7541,7 @@ class App:
         Pill(atop, "Clear", self._glm_clear,
              kind="secondary", height=28).cv.pack(side="right")
         self._ai_sub_lbl = tk.Label(
-            ahead, text="Ask GLM-5.1 for book recommendations inside the app",
+            ahead, text=self._ai_subtitle_text(),
             bg=BG, fg=FG2, font="zf11", anchor="w")
         self._ai_sub_lbl.pack(fill="x", pady=(px(3), px(12)))
         aprow = tk.Frame(ahead, bg=INPUT, highlightbackground=INPUT_BORDER,
@@ -7523,7 +7555,7 @@ class App:
                                  padx=px(12), pady=px(9))
         self._ai_prompt_ent.bind("<Return>", lambda _e: self._glm_ask())
         self._ai_ask_pill = Pill(
-            aprow, "Ask GLM", self._glm_ask, kind="primary", height=32, bg=INPUT)
+            aprow, "Ask AI", self._glm_ask, kind="primary", height=32, bg=INPUT)
         self._ai_ask_pill.cv.pack(side="right", padx=px(6), pady=px(4))
         self._ai_chips_frame = tk.Frame(ahead, bg=BG)
         self._ai_chips_frame.pack(fill="x", pady=(0, px(8)))
@@ -7782,12 +7814,12 @@ class App:
                  bg=CARD, fg=FG3, font="zf9").pack(
                      side="left", padx=(px(12), 0))
 
-        # AI Recommendations (GLM 5.1) — strictly opt-in; hidden everywhere unless On
+        # AI Recommendations — strictly opt-in; hidden everywhere unless On
         gb = Panel(sw, px(136))
         gb.pack(fill="x", pady=(0, px(14)))
         ghead = tk.Frame(gb.inner, bg=CARD)
         ghead.pack(fill="x", padx=px(10), pady=(px(10), px(4)))
-        tk.Label(ghead, text="AI Recommendations (GLM 5.1)", bg=CARD, fg=FG,
+        tk.Label(ghead, text="AI Recommendations", bg=CARD, fg=FG,
                  font="zf12b", anchor="w").pack(side="left")
         grow = tk.Frame(gb.inner, bg=CARD)
         grow.pack(fill="x", padx=px(10), pady=(px(4), px(6)))
@@ -8757,21 +8789,28 @@ class App:
 
     # ------------------------------------------------------------ GLM AI picks
 
+    def _ai_subtitle_text(self):
+        cfg = load_glm_config()
+        model = (cfg.get("model") or GLM_DEFAULT_MODEL).strip()
+        prov = _ai_provider_label(cfg.get("base_url"))
+        return f"Ask {model} ({prov}) for book recommendations inside the app"
+
     def _glm_summary_text(self):
         cfg = load_glm_config()
-        if not cfg.get("api_key"):
-            return "Not configured — add your Z.ai or BigModel Coding Plan API key"
         base = (cfg.get("base_url") or GLM_DEFAULT_BASE_URL).rstrip("/")
-        prov = ("Z.ai Global" if "api.z.ai" in base
-                else "BigModel CN" if "bigmodel.cn" in base
-                else urllib.parse.urlparse(base).netloc or base)
+        prov = _ai_provider_label(base)
         model = cfg.get("model") or GLM_DEFAULT_MODEL
+        if not _ai_is_configured(cfg):
+            return f"Not configured — add an API key for {prov} (or pick OpenCode Free)"
         return f"Configured · {model} · {prov}"
 
     def _refresh_glm_summary(self):
         lbl = getattr(self, "_glm_acct_lbl", None)
         if lbl is not None and lbl.winfo_exists():
             lbl.configure(text=self._glm_summary_text())
+        sub = getattr(self, "_ai_sub_lbl", None)
+        if sub is not None and sub.winfo_exists():
+            sub.configure(text=self._ai_subtitle_text())
 
     def _set_glm_enabled(self, on):
         on = bool(on)
@@ -8798,7 +8837,7 @@ class App:
         cfg = load_glm_config()
         dlg = tk.Toplevel(self.root)
         self._glm_dlg = dlg
-        dlg.title("GLM Coding Plan Account")
+        dlg.title("AI Provider Account")
         dlg.configure(bg=BG)
         dlg.transient(self.root)
         dlg.resizable(False, False)
@@ -8807,13 +8846,13 @@ class App:
         wrap = tk.Frame(dlg, bg=BG)
         wrap.pack(fill="both", expand=True, padx=px(24), pady=px(18))
 
-        tk.Label(wrap, text="GLM Coding Plan (5.1)", bg=BG, fg=FG,
+        tk.Label(wrap, text="AI Provider Account", bg=BG, fg=FG,
                  font="zf17b", anchor="w").pack(fill="x")
         tk.Label(
             wrap,
-            text="Connect your Z.ai or BigModel Coding Plan API key for in-app "
-                 "book recommendations.",
-            bg=BG, fg=FG2, font="zf10", anchor="w", wraplength=px(480),
+            text="Connect Z.ai, BigModel, OpenCode Free, or OpenRouter for "
+                 "in-app book recommendations.",
+            bg=BG, fg=FG2, font="zf10", anchor="w", wraplength=px(520),
             justify="left").pack(fill="x", pady=(px(3), px(12)))
 
         # Provider preset buttons
@@ -8822,16 +8861,44 @@ class App:
         prow = tk.Frame(wrap, bg=BG)
         prow.pack(fill="x", pady=(0, px(8)))
         v_base = tk.StringVar(value=cfg.get("base_url") or GLM_DEFAULT_BASE_URL)
+        v_model = tk.StringVar(value=cfg.get("model") or GLM_DEFAULT_MODEL)
         preset_pills = {}
+        key_hint_lbl = [None]
+        model_hint_lbl = [None]
+
+        def _update_provider_hints(url):
+            if key_hint_lbl[0] is not None:
+                if not _ai_needs_api_key(url):
+                    key_hint_lbl[0].configure(
+                        text="Optional for OpenCode Free — leave blank to use the free public tier")
+                elif bool(cfg.get("api_key")):
+                    key_hint_lbl[0].configure(
+                        text="Leave blank to keep your saved key, or paste a new one")
+                else:
+                    key_hint_lbl[0].configure(
+                        text="Stored encrypted on Windows / chmod 600 on macOS")
+            if model_hint_lbl[0] is not None:
+                low = (url or "").lower()
+                if "opencode.ai" in low:
+                    model_hint_lbl[0].configure(
+                        text="Free examples: big-pickle, nemotron-3-ultra-free")
+                elif "openrouter.ai" in low:
+                    model_hint_lbl[0].configure(
+                        text="Auto-free: openrouter/free (or any :free / paid model slug)")
+                else:
+                    model_hint_lbl[0].configure(
+                        text="Examples: glm-5.1, glm-5.3-flash")
 
         def pick_preset(key):
-            _, url = GLM_PRESETS[key]
+            _, url, def_model, _ = GLM_PRESETS[key]
             v_base.set(url)
+            v_model.set(def_model)
             for k, p in preset_pills.items():
                 p.set_active(k == key)
+            _update_provider_hints(url)
 
         cur_base = (cfg.get("base_url") or GLM_DEFAULT_BASE_URL).rstrip("/")
-        for i, (key, (label, url)) in enumerate(GLM_PRESETS.items()):
+        for i, (key, (label, url, _dm, _nk)) in enumerate(GLM_PRESETS.items()):
             pill = Pill(prow, label, lambda k=key: pick_preset(k),
                         kind="secondary", height=28)
             pill.cv.pack(side="left", padx=(0 if i == 0 else px(8), 0))
@@ -8861,25 +8928,21 @@ class App:
                                 font="zf9b", cursor="hand2", padx=px(10))
                 tbtn.pack(side="right")
                 tbtn.bind("<Button-1>", lambda _e: toggle())
-            if hint:
-                tk.Label(wrap, text=hint, bg=BG, fg=FG3, font="zf9",
-                         anchor="w").pack(fill="x", pady=(px(2), 0))
-            return ent
+            hlbl = tk.Label(wrap, text=hint, bg=BG, fg=FG3, font="zf9",
+                            anchor="w")
+            hlbl.pack(fill="x", pady=(px(2), 0))
+            return ent, hlbl
 
         has_key = bool(cfg.get("api_key"))
         v_key = tk.StringVar(value="")
-        e_key = make_field(
-            "Coding Plan API Key", v_key,
-            hint=("Leave blank to keep your saved key, or paste a new one"
-                  if has_key else "Stored encrypted on Windows / chmod 600 on macOS"),
-            secret=True)
-        v_model = tk.StringVar(value=cfg.get("model") or GLM_DEFAULT_MODEL)
-        make_field("Model", v_model, hint="Default: glm-5.1")
+        e_key, key_hint_lbl[0] = make_field("API Key", v_key, hint="", secret=True)
+        _, model_hint_lbl[0] = make_field("Model", v_model, hint="")
         make_field("API Base URL (HTTPS)", v_base,
-                   hint="OpenAI-compatible /coding/paas/v4 endpoint")
+                   hint="Any OpenAI-compatible /v1 or /coding/paas/v4 endpoint")
+        _update_provider_hints(cur_base)
 
         lib_state = {"on": bool(cfg.get("include_library", True))}
-        tk.Label(wrap, text="Share library & device titles with GLM", bg=BG,
+        tk.Label(wrap, text="Share library & device titles with AI", bg=BG,
                  fg=FG, font="zf10b", anchor="w").pack(
                      fill="x", pady=(px(10), px(4)))
         lrow = tk.Frame(wrap, bg=BG)
@@ -8917,7 +8980,7 @@ class App:
         def test_conn():
             try:
                 test_cfg = collect_cfg()
-                if not test_cfg["api_key"]:
+                if not _ai_is_configured(test_cfg):
                     status_lbl.configure(text="Enter an API key first.", fg=RED)
                     return
             except Exception as ex:
@@ -9065,17 +9128,18 @@ class App:
         if not prompt:
             return
         cfg = load_glm_config()
-        if not cfg.get("api_key"):
+        if not _ai_is_configured(cfg):
             self._ai_status_lbl.configure(
-                text="Configure your GLM Coding Plan API key in Settings first.",
+                text="Configure an AI provider in Settings first.",
                 fg=RED)
             self._open_glm_config_dialog()
             return
+        model_name = (cfg.get("model") or GLM_DEFAULT_MODEL).strip()
         self._glm_prompt_text = prompt
         self._glm_seq += 1
         seq = self._glm_seq
         self._glm_busy = True
-        self._ai_status_lbl.configure(text="Asking GLM-5.1…", fg=FG2)
+        self._ai_status_lbl.configure(text=f"Asking {model_name}…", fg=FG2)
         self._ai_summary_lbl.configure(text="")
         for w in self._ai_grid.winfo_children():
             w.destroy()
