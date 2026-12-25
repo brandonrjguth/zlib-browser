@@ -3739,9 +3739,15 @@ def glm_recommend_books(cfg, prompt, get_library_fn, search_catalog_fn,
                     ]
                 }, ensure_ascii=False)
             elif name == "show_recommendations":
+                raw_b = args.get("books")
+                if isinstance(raw_b, str):
+                    try:
+                        raw_b = json.loads(raw_b)
+                    except Exception:
+                        pass
                 final_recs = {
-                    "summary": (args.get("summary") or "").strip(),
-                    "books": list(args.get("books") or []),
+                    "summary": str(args.get("summary") or "").strip(),
+                    "books": raw_b if isinstance(raw_b, list) else ([] if raw_b is None else raw_b),
                 }
                 tool_out = json.dumps({"status": "displayed"})
             else:
@@ -3756,22 +3762,52 @@ def glm_recommend_books(cfg, prompt, get_library_fn, search_catalog_fn,
 
     if final_recs is None:
         final_recs = _extract_glm_json_recs(last_text)
-    if not final_recs or not final_recs.get("books"):
+    if not final_recs:
         raise RuntimeError(
             last_text.strip()[:300]
-            or "GLM did not return any book recommendations.")
+            or "The AI did not return any book recommendations.")
+    raw_books = final_recs.get("books")
+    if isinstance(raw_books, str):
+        try:
+            raw_books = json.loads(raw_books)
+        except Exception:
+            parsed_fb = _extract_glm_json_recs(raw_books)
+            raw_books = (parsed_fb.get("books") if parsed_fb else None)
     clean_books = []
-    for item in final_recs.get("books") or []:
-        if not isinstance(item, dict):
-            continue
-        t = (item.get("title") or "").strip()
-        if not t:
-            continue
-        clean_books.append({
-            "title": t,
-            "author": (item.get("author") or "").strip(),
-            "reason": (item.get("reason") or "").strip(),
-        })
+    if isinstance(raw_books, list):
+        for item in raw_books:
+            if isinstance(item, str):
+                s = item.strip()
+                if not s:
+                    continue
+                if " — " in s:
+                    t, a = s.split(" — ", 1)
+                elif " - " in s:
+                    t, a = s.split(" - ", 1)
+                elif " by " in s.lower():
+                    idx_by = s.lower().rfind(" by ")
+                    t, a = s[:idx_by], s[idx_by + 4:]
+                else:
+                    t, a = s, ""
+                t = t.strip().strip('"“”')
+                a = a.strip()
+                if t:
+                    clean_books.append({"title": t, "author": a, "reason": ""})
+                continue
+            if not isinstance(item, dict):
+                continue
+            t = str(item.get("title") or item.get("name")
+                    or item.get("book") or "").strip()
+            if not t:
+                continue
+            a = str(item.get("author") or item.get("writer") or "").strip()
+            r = str(item.get("reason") or item.get("why")
+                    or item.get("description") or item.get("blurb") or "").strip()
+            clean_books.append({"title": t, "author": a, "reason": r})
+    if not clean_books:
+        raise RuntimeError(
+            "The AI returned a summary with no parseable book list — try again "
+            "or switch models in Settings.")
     return {
         "summary": (final_recs.get("summary") or "").strip(),
         "books": clean_books,
