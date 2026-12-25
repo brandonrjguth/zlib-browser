@@ -145,7 +145,6 @@ BOOK_OVERRIDES_PATH = os.path.join(APP_DIR, ".book_overrides.json")
 GLM_CONFIG_PATH = os.path.join(APP_DIR, ".glm_config.json")
 GLM_PRESETS = {
     "zai": ("Z.ai Global", "https://api.z.ai/api/coding/paas/v4", "glm-5.1", True),
-    "bigmodel": ("BigModel CN", "https://open.bigmodel.cn/api/coding/paas/v4", "glm-5.1", True),
     "opencode": ("OpenCode Free", "https://opencode.ai/zen/v1", "big-pickle", False),
     "openrouter": ("OpenRouter", "https://openrouter.ai/api/v1", "openrouter/free", True),
 }
@@ -157,8 +156,6 @@ def _ai_provider_label(base_url):
     b = (base_url or GLM_DEFAULT_BASE_URL).rstrip("/").lower()
     if "api.z.ai" in b:
         return "Z.ai Global"
-    if "bigmodel.cn" in b:
-        return "BigModel CN"
     if "opencode.ai" in b:
         return "OpenCode Free"
     if "openrouter.ai" in b:
@@ -3592,12 +3589,12 @@ def _glm_chat_completion(cfg, messages, tools=None, timeout=60):
                 detail = em["message"]
         except Exception:
             pass
-        raise RuntimeError(f"GLM API error (HTTP {e.code}): {detail or e.reason}")
+        raise RuntimeError(f"AI API error (HTTP {e.code}): {detail or e.reason}")
     data = json.loads(raw)
     if isinstance(data, dict) and data.get("error"):
         em = data["error"]
         msg = em.get("message") if isinstance(em, dict) else str(em)
-        raise RuntimeError(f"GLM API error: {msg}")
+        raise RuntimeError(f"AI API error: {msg}")
     return data
 
 
@@ -8850,7 +8847,7 @@ class App:
                  font="zf17b", anchor="w").pack(fill="x")
         tk.Label(
             wrap,
-            text="Connect Z.ai, BigModel, OpenCode Free, or OpenRouter for "
+            text="Connect Z.ai, OpenCode Free, or OpenRouter for "
                  "in-app book recommendations.",
             bg=BG, fg=FG2, font="zf10", anchor="w", wraplength=px(520),
             justify="left").pack(fill="x", pady=(px(3), px(12)))
@@ -8970,8 +8967,21 @@ class App:
         def collect_cfg():
             base = v_base.get().strip().rstrip("/")
             _require_https_url(base)
+            entered_key = v_key.get().strip()
+            saved_host = urllib.parse.urlparse(
+                (cfg.get("base_url") or "").strip()).netloc.lower()
+            new_host = urllib.parse.urlparse(base).netloc.lower()
+            if entered_key:
+                final_key = entered_key
+            elif not _ai_needs_api_key(base):
+                # OpenCode Free public tier: never leak another provider's saved key
+                final_key = ""
+            elif saved_host and saved_host == new_host:
+                final_key = cfg.get("api_key", "")
+            else:
+                final_key = ""
             return {
-                "api_key": v_key.get().strip() or cfg.get("api_key", ""),
+                "api_key": final_key,
                 "base_url": base,
                 "model": v_model.get().strip() or GLM_DEFAULT_MODEL,
                 "include_library": lib_state["on"],
