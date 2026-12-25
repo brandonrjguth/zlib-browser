@@ -3537,8 +3537,9 @@ _GLM_TOOLS = [
 ]
 
 
-def _glm_chat_completion(cfg, messages, tools=None, timeout=60):
-    """Call an OpenAI-compatible chat completions endpoint (Z.ai, BigModel,
+def _glm_chat_completion(cfg, messages, tools=None, timeout=60,
+                         response_format=None, max_tokens=2048):
+    """Call an OpenAI-compatible chat completions endpoint (Z.ai,
     OpenCode Zen Free, OpenRouter, or custom) strictly over HTTPS."""
     base_url = (cfg.get("base_url") or GLM_DEFAULT_BASE_URL).strip().rstrip("/")
     _require_https_url(base_url)
@@ -3555,6 +3556,10 @@ def _glm_chat_completion(cfg, messages, tools=None, timeout=60):
         "messages": messages,
         "temperature": 0.7,
     }
+    if max_tokens:
+        payload["max_tokens"] = int(max_tokens)
+    if response_format is not None:
+        payload["response_format"] = response_format
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
@@ -3599,31 +3604,128 @@ def _glm_chat_completion(cfg, messages, tools=None, timeout=60):
 
 
 def _extract_glm_json_recs(text):
-    """Parse fallback JSON recommendations if GLM replies with text instead of
-    calling show_recommendations."""
+    """Parse recommendations JSON from model text (handles fenced blocks,
+    raw JSON objects, bare JSON arrays, and trailing commas)."""
     if not text:
         return None
-    cands = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S | re.I)
+    cands = re.findall(r"```(?:json)?\s*([\[{].*?[\]}])\s*```", text, re.S | re.I)
     cands.append(text)
     for blob in cands:
+        # 1. Try JSON object {"summary": ..., "books": [...]}
         st = blob.find("{")
         en = blob.rfind("}")
-        if st < 0 or en <= st:
-            continue
-        try:
-            obj = json.loads(blob[st:en + 1])
-        except Exception:
-            continue
-        if isinstance(obj, dict) and isinstance(obj.get("books"), list):
-            return obj
+        if st >= 0 and en > st:
+            piece = blob[st:en + 1]
+            for attempt in (piece, re.sub(r",\s*([}\]])", r"\1", piece)):
+                try:
+                    obj = json.loads(attempt)
+                    if isinstance(obj, dict) and isinstance(
+                            obj.get("books") or obj.get("recommendations"), (list, str)):
+                        if "books" not in obj and "recommendations" in obj:
+                            obj["books"] = obj["recommendations"]
+                        return obj
+                except Exception:
+                    pass
+        # 2. Try bare JSON array [{"title": ..., "author": ..., "reason": ...}]
+        sa = blob.find("[")
+        ea = blob.rfind("]")
+        if sa >= 0 and ea > sa:
+            piece = blob[sa:ea + 1]
+            for attempt in (piece, re.sub(r",\s*([}\]])", r"\1", piece)):
+                try:
+                    arr = json.loads(attempt)
+                    if isinstance(arr, list) and arr:
+                        return {"summary": "", "books": arr}
+                except Exception:
+                    pass
     return None
 
 
+def _parse_text_bullet_recs(text):
+    """Last-resort parser for numbered/bulleted book lists if a model ignores
+    JSON instructions (e.g. '1. **Joyland** by Stephen King — blurb')."""
+    if not text:
+        return []
+    books = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        m = re.match(r"^(?:\d+[.)]\s*|[-*•]\s+)(.+)$", line)
+        if not m:
+            continue
+        body = re.sub(r"\*\*|\*", "", m.group(1)).strip()
+        if len(body) < 4:
+            continue
+        reason = ""
+        for sep in (": ", " — ", " – "):
+            if sep in body:
+                head, tail = body.split(sep, 1)
+                # Treat tail as reason only if head looks like "Title by Author"
+                # or "Title — Author"
+                if " by " in head.lower() or sep == ": ":
+                    body, reason = head.strip(), tail.strip()
+                    break
+        title, author = body, ""
+        if " by " in body.lower():
+            idx = body.lower().rfind(" by ")
+            title, author = body[:idx].strip(), body[idx + 4:].strip()
+        elif " — " in body:
+            title, author = [p.strip() for p in body.split(" — ", 1)]
+        elif " - " in body:
+            title, author = [p.strip() for p in body.split(" - ", 1)]
+        title = title.strip().strip('"“”')
+        if title and len(title) <= 120:
+            books.append({"title": title, "author": author, "reason": reason})
+    return books
+
+
+def _normalize_rec_books(raw_books):
+    if isinstance(raw_books, str):
+        try:
+            raw_books = json.loads(raw_books)
+        except Exception:
+            fb = _extract_glm_json_recs(raw_books)
+            raw_books = fb.get("books") if fb else None
+    clean = []
+    if not isinstance(raw_books, list):
+        return clean
+    for item in raw_books:
+        if isinstance(item, str):
+            s = item.strip()
+            if not s:
+                continue
+            if " — " in s:
+                t, a = s.split(" — ", 1)
+            elif " - " in s:
+                t, a = s.split(" - ", 1)
+            elif " by " in s.lower():
+                idx_by = s.lower().rfind(" by ")
+                t, a = s[:idx_by], s[idx_by + 4:]
+            else:
+                t, a = s, ""
+            t = t.strip().strip('"“”')
+            a = a.strip()
+            if t:
+                clean.append({"title": t, "author": a, "reason": ""})
+            continue
+        if not isinstance(item, dict):
+            continue
+        t = str(item.get("title") or item.get("name")
+                or item.get("book") or "").strip()
+        if not t:
+            continue
+        a = str(item.get("author") or item.get("writer") or "").strip()
+        r = str(item.get("reason") or item.get("why")
+                or item.get("description") or item.get("blurb") or "").strip()
+        clean.append({"title": t, "author": a, "reason": r})
+    return clean
+
+
 def glm_recommend_books(cfg, prompt, get_library_fn, search_catalog_fn,
-                        on_status=None, max_turns=4, history=None):
-    """Run a fast single-turn (or minimal multi-turn) structured call with
-    GLM 5.1. Pre-attaches the user's library directly in the system prompt
-    so we skip the wasted get_user_library round-trip and save API latency."""
+                        on_status=None, max_turns=2, history=None):
+    """Ask the configured AI model for structured JSON book recommendations.
+    Pre-attaches the user's library inline and uses direct JSON output
+    (much faster and far more reliable across GLM-5.3-Flash, GLM-5.1,
+    OpenCode Free, and OpenRouter than nested tool_calls)."""
     include_lib = bool(cfg.get("include_library", True))
     sys_parts = [
         "You are an expert book recommender built into Z-Library Browser.",
@@ -3650,12 +3752,13 @@ def glm_recommend_books(cfg, prompt, get_library_fn, search_catalog_fn,
         "If earlier conversation turns are provided, treat the new user "
         "message as a follow-up — respect preferences/exclusions from prior "
         "turns, handle references like '#2' or 'more like the first one', and "
-        "do not repeat previously recommended books unless asked. "
-        "Call show_recommendations immediately with 4 to 8 books, a concise "
-        "1-2 sentence summary, and a crisp one-sentence reason for each book. "
-        "(The app will look up covers and download links automatically in parallel.) "
-        "If tools are unavailable, reply with pure JSON matching "
-        '{"summary": "...", "books": [{"title": "...", "author": "...", "reason": "..."}]}.'
+        "do not repeat previously recommended books unless asked.\n"
+        "Respond ONLY with a valid JSON object matching this exact schema "
+        "(no markdown fences, no commentary outside JSON):\n"
+        '{"summary": "1-2 sentence overview", '
+        '"books": [{"title": "Exact Book Title", "author": "Author Name", '
+        '"reason": "One crisp sentence on why this fits."}]}\n'
+        "Include 4 to 8 books in the books array."
     )
     messages = [{"role": "system", "content": "\n\n".join(sys_parts)}]
     for h in (history or [])[-12:]:
@@ -3664,154 +3767,58 @@ def glm_recommend_books(cfg, prompt, get_library_fn, search_catalog_fn,
         if role in ("user", "assistant") and content:
             messages.append({"role": role, "content": content})
     messages.append({"role": "user", "content": prompt.strip()})
-    tools = [
-        t for t in _GLM_TOOLS
-        if t["function"]["name"] == "show_recommendations"
-    ]
-    catalog_cache = {}
-    final_recs = None
-    last_text = ""
 
-    use_tools = True
-    for turn in range(max_turns):
-        if on_status and turn > 0:
-            on_status("Finalizing recommendations…")
-        try:
-            resp = _glm_chat_completion(
-                cfg, messages, tools=tools if use_tools else None)
-        except RuntimeError as ex:
-            if use_tools and ("tool" in str(ex).lower()
-                              or "function" in str(ex).lower()):
-                use_tools = False
-                resp = _glm_chat_completion(cfg, messages, tools=None)
-            else:
-                raise
-        choices = (resp or {}).get("choices") or []
-        if not choices:
-            break
-        msg = choices[0].get("message") or {}
-        content = msg.get("content") or ""
-        if content:
-            last_text = content
-        tcalls = msg.get("tool_calls") or []
-        if not tcalls:
-            parsed = _extract_glm_json_recs(content)
-            if parsed:
-                final_recs = parsed
-            break
-        messages.append({
-            "role": "assistant",
-            "content": content or None,
-            "tool_calls": tcalls,
-        })
-        for tc in tcalls:
-            fn = tc.get("function") or {}
-            name = fn.get("name") or ""
-            raw_args = fn.get("arguments") or "{}"
+    resp = None
+    try:
+        resp = _glm_chat_completion(
+            cfg, messages,
+            response_format={"type": "json_object"},
+            max_tokens=2048)
+    except RuntimeError as ex:
+        low = str(ex).lower()
+        if any(w in low for w in ("response_format", "json_object", "unsupported", "invalid parameter")):
+            resp = _glm_chat_completion(cfg, messages, max_tokens=2048)
+        else:
+            raise
+
+    choices = (resp or {}).get("choices") or []
+    msg = (choices[0].get("message") or {}) if choices else {}
+    content = (msg.get("content") or "").strip()
+    if not content:
+        content = (msg.get("reasoning_content") or "").strip()
+
+    parsed = _extract_glm_json_recs(content)
+    summary = str((parsed or {}).get("summary") or "").strip()
+    clean_books = _normalize_rec_books((parsed or {}).get("books"))
+
+    # Fallback: if a model returned a numbered/bulleted list instead of JSON
+    if not clean_books and content:
+        clean_books = _parse_text_bullet_recs(content)
+
+    # Also handle models that still spontaneously emit tool_calls
+    if not clean_books and msg.get("tool_calls"):
+        for tc in msg.get("tool_calls") or []:
+            raw_args = (tc.get("function") or {}).get("arguments") or "{}"
             try:
-                args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
             except Exception:
-                args = {}
-            call_id = tc.get("id") or f"call_{name}"
-            if name == "get_user_library":
-                if on_status:
-                    on_status("Checking your library & device…")
-                res = get_library_fn() if include_lib else []
-                tool_out = json.dumps({"owned_books": res}, ensure_ascii=False)
-            elif name == "search_catalog":
-                q = (args.get("query") or "").strip()
-                lim = max(1, min(10, int(args.get("limit") or 6)))
-                if on_status:
-                    on_status(f"Searching Z-Library for “{q}”…")
-                hits = search_catalog_fn(q, lim) if q else []
-                for h in hits:
-                    k = f"{(h.get('title') or '').lower()}|{(h.get('author') or '').lower()}"
-                    catalog_cache[k] = h
-                tool_out = json.dumps({
-                    "results": [
-                        {
-                            "title": h.get("title", ""),
-                            "author": h.get("author", ""),
-                            "year": h.get("year", ""),
-                            "extension": h.get("extension", ""),
-                        }
-                        for h in hits
-                    ]
-                }, ensure_ascii=False)
-            elif name == "show_recommendations":
-                raw_b = args.get("books")
-                if isinstance(raw_b, str):
-                    try:
-                        raw_b = json.loads(raw_b)
-                    except Exception:
-                        pass
-                final_recs = {
-                    "summary": str(args.get("summary") or "").strip(),
-                    "books": raw_b if isinstance(raw_b, list) else ([] if raw_b is None else raw_b),
-                }
-                tool_out = json.dumps({"status": "displayed"})
-            else:
-                tool_out = json.dumps({"error": f"Unknown tool: {name}"})
-            messages.append({
-                "role": "tool",
-                "tool_call_id": call_id,
-                "content": tool_out,
-            })
-        if final_recs is not None:
-            break
+                args = _extract_glm_json_recs(str(raw_args)) or {}
+            if isinstance(args, dict):
+                if not summary and args.get("summary"):
+                    summary = str(args["summary"]).strip()
+                clean_books.extend(_normalize_rec_books(
+                    args.get("books") or args.get("recommendations")))
 
-    if final_recs is None:
-        final_recs = _extract_glm_json_recs(last_text)
-    if not final_recs:
-        raise RuntimeError(
-            last_text.strip()[:300]
-            or "The AI did not return any book recommendations.")
-    raw_books = final_recs.get("books")
-    if isinstance(raw_books, str):
-        try:
-            raw_books = json.loads(raw_books)
-        except Exception:
-            parsed_fb = _extract_glm_json_recs(raw_books)
-            raw_books = (parsed_fb.get("books") if parsed_fb else None)
-    clean_books = []
-    if isinstance(raw_books, list):
-        for item in raw_books:
-            if isinstance(item, str):
-                s = item.strip()
-                if not s:
-                    continue
-                if " — " in s:
-                    t, a = s.split(" — ", 1)
-                elif " - " in s:
-                    t, a = s.split(" - ", 1)
-                elif " by " in s.lower():
-                    idx_by = s.lower().rfind(" by ")
-                    t, a = s[:idx_by], s[idx_by + 4:]
-                else:
-                    t, a = s, ""
-                t = t.strip().strip('"“”')
-                a = a.strip()
-                if t:
-                    clean_books.append({"title": t, "author": a, "reason": ""})
-                continue
-            if not isinstance(item, dict):
-                continue
-            t = str(item.get("title") or item.get("name")
-                    or item.get("book") or "").strip()
-            if not t:
-                continue
-            a = str(item.get("author") or item.get("writer") or "").strip()
-            r = str(item.get("reason") or item.get("why")
-                    or item.get("description") or item.get("blurb") or "").strip()
-            clean_books.append({"title": t, "author": a, "reason": r})
     if not clean_books:
+        snippet = re.sub(r"\s+", " ", content)[:200]
         raise RuntimeError(
-            "The AI returned a summary with no parseable book list — try again "
-            "or switch models in Settings.")
+            f"Could not parse a book list from the AI reply"
+            + (f" (got: {snippet})" if snippet else " (empty response)."))
+
     return {
-        "summary": (final_recs.get("summary") or "").strip(),
+        "summary": summary,
         "books": clean_books,
-        "catalog_cache": catalog_cache,
+        "catalog_cache": {},
     }
 
 
