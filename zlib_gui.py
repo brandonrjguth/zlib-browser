@@ -7654,19 +7654,66 @@ class App:
             ahead, text=self._ai_subtitle_text(),
             bg=BG, fg=FG2, font="zf11", anchor="w")
         self._ai_sub_lbl.pack(fill="x", pady=(px(3), px(12)))
-        aprow = tk.Frame(ahead, bg=INPUT, highlightbackground=INPUT_BORDER,
-                         highlightthickness=1)
-        aprow.pack(fill="x", pady=(0, px(10)))
+        # Full-pill rounded prompt bar matching the top search bar aesthetic
+        ap_h = px(46)
+        ap_cv = tk.Canvas(ahead, height=ap_h, bg=BG,
+                          highlightthickness=0, bd=0)
+        ap_cv.pack(fill="x", pady=(0, px(10)))
+        self._ai_prompt_cv = ap_cv
+        self._ai_prompt_focused = False
+        self._ai_prompt_ph = "Describe a mood, author, or book you loved…"
+        self._ai_prompt_has_ph = False
         self._ai_prompt_var = tk.StringVar(value=self._glm_prompt_text)
         self._ai_prompt_ent = tk.Entry(
-            aprow, textvariable=self._ai_prompt_var, bg=INPUT, fg=FG,
+            ap_cv, textvariable=self._ai_prompt_var, bg=INPUT, fg=FG,
             insertbackground=FG, relief="flat", bd=0, font="zf11")
-        self._ai_prompt_ent.pack(side="left", fill="x", expand=True,
-                                 padx=px(12), pady=px(9))
-        self._ai_prompt_ent.bind("<Return>", lambda _e: self._glm_ask())
         self._ai_ask_pill = Pill(
-            aprow, "Ask AI", self._glm_ask, kind="primary", height=32, bg=INPUT)
-        self._ai_ask_pill.cv.pack(side="right", padx=px(6), pady=px(4))
+            ap_cv, "Ask AI", self._glm_ask, kind="primary", height=32, bg=INPUT)
+        ap_ent_win = ap_cv.create_window(
+            px(20), ap_h / 2, window=self._ai_prompt_ent, anchor="w")
+        ap_btn_win = ap_cv.create_window(
+            px(100), ap_h / 2, window=self._ai_ask_pill.cv, anchor="e")
+
+        def _redraw_ai_prompt(_e=None):
+            w = ap_cv.winfo_width()
+            if w <= 2:
+                return
+            ap_cv.delete("apbg")
+            img = (rounded_photo(w, ap_h, INPUT, ACCENT, line=1.4)
+                   if self._ai_prompt_focused
+                   else rounded_photo(w, ap_h, INPUT, INPUT_BORDER))
+            ap_cv._bg_img = img
+            ap_cv.create_image(0, 0, image=img, anchor="nw", tags="apbg")
+            ap_cv.tag_lower("apbg")
+            bw = self._ai_ask_pill.cv.winfo_reqwidth() or px(84)
+            btn_x = w - px(7)
+            ap_cv.coords(ap_btn_win, btn_x, ap_h / 2)
+            ap_cv.itemconfig(
+                ap_ent_win, width=max(px(80), btn_x - bw - px(32)))
+
+        def _ai_ph_in(_e=None):
+            self._ai_prompt_focused = True
+            if self._ai_prompt_has_ph:
+                self._ai_prompt_has_ph = False
+                self._ai_prompt_var.set("")
+                self._ai_prompt_ent.configure(fg=FG)
+            _redraw_ai_prompt()
+
+        def _ai_ph_out(_e=None):
+            self._ai_prompt_focused = False
+            if not self._ai_prompt_var.get().strip():
+                self._ai_prompt_has_ph = True
+                self._ai_prompt_ent.configure(fg=FG3)
+                self._ai_prompt_var.set(self._ai_prompt_ph)
+            _redraw_ai_prompt()
+
+        ap_cv.bind("<Configure>", _redraw_ai_prompt)
+        ap_cv.bind("<Button-1>", lambda _e: self._ai_prompt_ent.focus_set())
+        self._ai_prompt_ent.bind("<FocusIn>", _ai_ph_in)
+        self._ai_prompt_ent.bind("<FocusOut>", _ai_ph_out)
+        self._ai_prompt_ent.bind("<Return>", lambda _e: self._glm_ask())
+        if not self._glm_prompt_text:
+            _ai_ph_out()
         self._ai_chips_frame = tk.Frame(ahead, bg=BG)
         self._ai_chips_frame.pack(fill="x", pady=(0, px(8)))
         self._ai_thread_lbl = tk.Label(
@@ -9178,6 +9225,9 @@ class App:
     def _glm_quick_ask(self, prompt):
         if hasattr(self, "_ai_prompt_var"):
             self._ai_prompt_var.set(prompt)
+            self._ai_prompt_has_ph = False
+            if hasattr(self, "_ai_prompt_ent"):
+                self._ai_prompt_ent.configure(fg=FG)
         self._glm_ask()
 
     def _render_glm_chips(self):
@@ -9246,8 +9296,9 @@ class App:
     def _glm_ask(self):
         if not self.glm_enabled:
             return
-        prompt = (self._ai_prompt_var.get()
-                  if hasattr(self, "_ai_prompt_var") else "").strip()
+        prompt = ("" if getattr(self, "_ai_prompt_has_ph", False)
+                  else (self._ai_prompt_var.get()
+                        if hasattr(self, "_ai_prompt_var") else "")).strip()
         if not prompt:
             return
         cfg = load_glm_config()
@@ -9399,13 +9450,36 @@ class App:
 
         for i, r in enumerate(self._glm_reasons):
             book = r.get("book")
-            card = tk.Frame(self._ai_reasons, bg=CARD,
-                            highlightbackground=CARD_BORDER,
-                            highlightthickness=1,
-                            cursor="hand2")
+            card_pad = px(3)
+            ins_x = px(14) + card_pad
+            ins_y = px(14) + card_pad
+            card = tk.Canvas(self._ai_reasons, bg=BG,
+                             highlightthickness=0, bd=0, cursor="hand2")
             card.pack(fill="x", pady=(0, px(10)))
-            row = tk.Frame(card, bg=CARD)
-            row.pack(fill="x", padx=px(14), pady=px(14))
+            row = tk.Frame(card, bg=CARD, cursor="hand2")
+            row_win = card.create_window(ins_x, ins_y, window=row, anchor="nw")
+
+            def _sync_card(e=None, cv=card, rw=row, rwin=row_win,
+                           ix=ins_x, iy=ins_y, cp=card_pad):
+                cw = cv.winfo_width()
+                if cw <= 2:
+                    return
+                rw_w = max(px(120), cw - 2 * ix)
+                cv.itemconfig(rwin, width=rw_w)
+                rw.update_idletasks()
+                ch = max(px(80), rw.winfo_reqheight() + 2 * iy)
+                if cv.winfo_reqheight() != ch:
+                    cv.configure(height=ch)
+                cv.delete("cbg")
+                img = card_photo(
+                    cw, ch, CARD, CARD_BORDER, radius=px(12),
+                    shadow_y=1, shadow_blur=4, shadow_alpha=18, pad=cp)
+                cv._bg_img = img
+                cv.create_image(0, 0, image=img, anchor="nw", tags="cbg")
+                cv.tag_lower("cbg")
+
+            card.bind("<Configure>", _sync_card)
+            row.bind("<Configure>", _sync_card)
 
             # Left: Poster cover
             poster = tk.Label(row, image=placeholder, bg=CARD,
