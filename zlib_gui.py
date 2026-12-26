@@ -6584,18 +6584,35 @@ class App:
         cv.create_window(px(18), px(pill_h) / 2, window=self.search_entry,
                          anchor="w", width=px(pill_w) - px(64),
                          height=px(pill_h) - px(10))
+        self._search_ph = "Search books, authors, ISBN…"
+        self._search_has_ph = False
+        self._search_ph_lbl = tk.Label(
+            cv, text=self._search_ph, bg=INPUT, fg=FG3,
+            font="zf11", anchor="w", cursor="xterm")
+        self._search_ph_win = cv.create_window(
+            px(18), px(pill_h) / 2, window=self._search_ph_lbl,
+            anchor="w", width=px(pill_w) - px(64),
+            height=px(pill_h) - px(12))
         self._mag = magnifier_photo(FG2)
         mag_item = cv.create_image(
             px(pill_w) - px(24), px(pill_h) / 2, image=self._mag,
             anchor="center")
         cv.tag_bind(mag_item, "<Button-1>", lambda e: self._on_search_submit())
+
+        def _focus_from_click(_e=None):
+            self._clear_search_placeholder()
+            self.search_entry.focus_set()
+
+        self._search_ph_lbl.bind("<Button-1>", _focus_from_click)
         cv.bind("<Button-1>", lambda e: (
-            self.search_entry.focus_set() if e.x < px(pill_w) - px(44) else None
+            _focus_from_click() if e.x < px(pill_w) - px(44) else None
         ))
-        self._search_ph = "Search books, authors, ISBN…"
-        self._search_has_ph = False
         self._set_search_placeholder()
         self.search_entry.bind("<FocusIn>", self._clear_search_placeholder)
+        self.search_entry.bind("<Button-1>", self._clear_search_placeholder,
+                               add="+")
+        self.search_entry.bind("<KeyPress>", self._clear_search_placeholder,
+                               add="+")
         self.search_entry.bind("<FocusOut>", self._set_search_placeholder)
         self.search_entry.bind("<Escape>", self._on_search_escape)
         self.search_entry.bind("<Return>", lambda e: self._on_search_submit())
@@ -6736,19 +6753,23 @@ class App:
         if hasattr(self, "_search_cv"):
             self._search_cv.itemconfig(
                 self._search_bg_item, image=self._search_img)
-        if not self.search_entry.get():
-            self._search_has_ph = True
-            self._set_entry_ph_style(self.search_entry, True)
-            self.search_entry.insert(0, self._search_ph)
+        self._search_has_ph = False
+        self._set_entry_ph_style(self.search_entry, False)
+        if hasattr(self, "_search_ph_win") and hasattr(self, "_search_cv"):
+            if not self.search_entry.get():
+                self._search_ph_lbl.configure(text=self._search_ph)
+                self._search_cv.itemconfig(self._search_ph_win, state="normal")
+            else:
+                self._search_cv.itemconfig(self._search_ph_win, state="hidden")
 
     def _clear_search_placeholder(self, _e=None):
         if hasattr(self, "_search_cv"):
             self._search_cv.itemconfig(
                 self._search_bg_item, image=self._search_img_focus)
-        if self._search_has_ph:
-            self._search_has_ph = False
-            self.search_entry.delete(0, "end")
-            self._set_entry_ph_style(self.search_entry, False)
+        self._search_has_ph = False
+        self._set_entry_ph_style(self.search_entry, False)
+        if hasattr(self, "_search_ph_win") and hasattr(self, "_search_cv"):
+            self._search_cv.itemconfig(self._search_ph_win, state="hidden")
 
     def _on_search_escape(self, _e=None):
         self.search_entry.delete(0, "end")
@@ -6759,6 +6780,7 @@ class App:
             self._dev_filter = ""
             self._render_device_grid()
         self.root.focus_set()
+        self._set_search_placeholder()
 
     def _search_raw_text(self):
         return "" if getattr(self, "_search_has_ph", False) \
@@ -6807,12 +6829,23 @@ class App:
             ph, val = "Search books, authors, ISBN…", self._query
         self._search_ph = ph
         self._search_has_ph = False
+        if hasattr(self, "_search_ph_lbl"):
+            self._search_ph_lbl.configure(text=ph)
         self.search_entry.delete(0, "end")
+        self._set_entry_ph_style(self.search_entry, False)
         if val:
-            self._set_entry_ph_style(self.search_entry, False)
             self.search_entry.insert(0, val)
+            if hasattr(self, "_search_ph_win") and hasattr(self, "_search_cv"):
+                self._search_cv.itemconfig(self._search_ph_win, state="hidden")
         else:
-            self._set_search_placeholder()
+            try:
+                focused = (self.root.focus_get() == self.search_entry)
+            except Exception:
+                focused = False
+            if focused:
+                self._clear_search_placeholder()
+            else:
+                self._set_search_placeholder()
 
     def _tb_button(self, parent, kind, command):
         """One window-chrome button with hover state and themed glyph."""
@@ -8672,22 +8705,47 @@ class App:
                  font="zf10b").pack(side="left", padx=(0, px(8)))
         self._update_url_var = tk.StringVar(value=self.update_url)
         self._update_url_var.trace_add("write", self._on_update_url_edited)
-        u_box = tk.Frame(urlrow, bg=INPUT, highlightbackground=INPUT_BORDER,
-                         highlightthickness=1)
-        u_box.pack(side="left", fill="x", expand=True, padx=(0, px(8)))
+        u_h = px(30)
+        u_cv = tk.Canvas(urlrow, height=u_h, bg=CARD,
+                         highlightthickness=0, bd=0)
+        u_cv.pack(side="left", fill="x", expand=True, padx=(0, px(8)))
         u_ent = self._make_entry(
-            u_box, textvariable=self._update_url_var, font="zf9")
-        u_ent.pack(fill="x", expand=True, padx=px(8), pady=px(5))
+            u_cv, textvariable=self._update_url_var, font="zf9")
+        u_ent_win = u_cv.create_window(
+            px(12), u_h / 2, window=u_ent, anchor="w", height=u_h - px(10))
+        u_state = {"focused": False}
+
+        def _redraw_update_url(_e=None):
+            w = u_cv.winfo_width()
+            if w <= 2:
+                return
+            u_cv.delete("ubg")
+            img = (rounded_photo(w, u_h, INPUT, ACCENT, line=1.4)
+                   if u_state["focused"]
+                   else rounded_photo(w, u_h, INPUT, INPUT_BORDER))
+            u_cv._bg_img = img
+            u_cv.create_image(0, 0, image=img, anchor="nw", tags="ubg")
+            u_cv.tag_lower("ubg")
+            u_cv.itemconfig(u_ent_win, width=max(px(60), w - px(24)))
+
+        def _u_focus(on):
+            u_state["focused"] = on
+            _redraw_update_url()
+
+        u_cv.bind("<Configure>", _redraw_update_url)
+        u_cv.bind("<Button-1>", lambda _e: u_ent.focus_set())
+        u_ent.bind("<FocusIn>", lambda _e: _u_focus(True))
+        u_ent.bind("<FocusOut>", lambda _e: _u_focus(False))
         u_ent.bind("<Return>", self._save_update_url)
         Pill(urlrow, "Save", self._save_update_url,
-             kind="secondary", height=28, bg=CARD).cv.pack(
+             kind="secondary", height=30, bg=CARD).cv.pack(
                  side="left", padx=(0, px(6)))
         Pill(urlrow, "Reset", self._clear_update_url,
-             kind="secondary", height=28, bg=CARD).cv.pack(side="left")
+             kind="secondary", height=30, bg=CARD).cv.pack(side="left")
 
         tk.Label(
             ub.inner,
-            text=(f"Leave blank for GitHub latest release ({DEFAULT_UPDATE_REPO}). "
+            text=(f"Blank = GitHub latest ({DEFAULT_UPDATE_REPO}). "
                   "Accepts a GitHub repo/release URL or direct HTTPS .zip URL."),
             bg=CARD, fg=FG3, font="zf9", anchor="w").pack(
                 fill="x", padx=px(10), pady=(px(2), px(10)))
@@ -11080,6 +11138,13 @@ class App:
         self.run(work)
 
     def _close_sub_menu(self):
+        job = getattr(self, "_card_subpop_hover_job", None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except tk.TclError:
+                pass
+            self._card_subpop_hover_job = None
         sub = getattr(self, "_card_subpop", None)
         if sub is not None:
             try:
@@ -11090,6 +11155,13 @@ class App:
 
     def _close_card_menu(self):
         self._close_sub_menu()
+        job = getattr(self, "_card_pop_hover_job", None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except tk.TclError:
+                pass
+            self._card_pop_hover_job = None
         pop = getattr(self, "_card_pop", None)
         if pop is not None:
             try:
@@ -11098,6 +11170,114 @@ class App:
                 pass
             self._card_pop = None
         _clear_active_hover()
+
+    @staticmethod
+    def _mac_objc_ctx():
+        """Load libobjc + AppKit helpers for native macOS window rounding."""
+        import ctypes
+        ctypes.cdll.LoadLibrary(
+            "/System/Library/Frameworks/AppKit.framework/AppKit")
+        objc = ctypes.cdll.LoadLibrary("/usr/lib/libobjc.dylib")
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        send_addr = ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value
+
+        def call(restype, argtypes, target, sel_name, *args):
+            fn = ctypes.CFUNCTYPE(
+                restype, ctypes.c_void_p, ctypes.c_void_p, *argtypes)(send_addr)
+            return fn(target, objc.sel_registerName(sel_name), *args)
+
+        return ctypes, objc, call
+
+    def _mac_nswindow_ptrs(self):
+        """Return the set of current NSWindow pointers for matching a new Toplevel."""
+        if sys.platform != "darwin":
+            return set()
+        try:
+            ctypes, objc, call = self._mac_objc_ctx()
+            app = call(ctypes.c_void_p, [], objc.objc_getClass(b"NSApplication"),
+                       b"sharedApplication")
+            wins = call(ctypes.c_void_p, [], app, b"windows")
+            if not wins:
+                return set()
+            n = call(ctypes.c_size_t, [], wins, b"count")
+            return {
+                call(ctypes.c_void_p, [ctypes.c_size_t], wins,
+                     b"objectAtIndex:", i)
+                for i in range(n)
+            }
+        except Exception:
+            return set()
+
+    def _mac_round_toplevel(self, title_tag, before_ptrs, radius, border_hex):
+        """Clip a borderless macOS Tk Toplevel to native rounded corners with
+        true transparency outside the radius, a crisp Retina border, and a
+        native Cocoa drop shadow (no BG square and no systemTransparent bug)."""
+        if sys.platform != "darwin":
+            return False
+        try:
+            ctypes, objc, call = self._mac_objc_ctx()
+            app = call(ctypes.c_void_p, [], objc.objc_getClass(b"NSApplication"),
+                       b"sharedApplication")
+            wins = call(ctypes.c_void_p, [], app, b"windows")
+            if not wins:
+                return False
+            n = call(ctypes.c_size_t, [], wins, b"count")
+            target = None
+            new_match = None
+            for i in range(n):
+                w = call(ctypes.c_void_p, [ctypes.c_size_t], wins,
+                         b"objectAtIndex:", i)
+                if not w:
+                    continue
+                if w not in before_ptrs:
+                    new_match = w
+                ns_t = call(ctypes.c_void_p, [], w, b"title")
+                if ns_t:
+                    c_t = call(ctypes.c_char_p, [], ns_t, b"UTF8String")
+                    if c_t and c_t.decode("utf-8", "ignore") == title_tag:
+                        target = w
+                        break
+            target = target or new_match
+            if not target:
+                return False
+
+            ns_color = objc.objc_getClass(b"NSColor")
+            clear = call(ctypes.c_void_p, [], ns_color, b"clearColor")
+            call(None, [ctypes.c_bool], target, b"setOpaque:", False)
+            call(None, [ctypes.c_void_p], target, b"setBackgroundColor:", clear)
+            call(None, [ctypes.c_bool], target, b"setHasShadow:", True)
+            call(None, [ctypes.c_bool], target,
+                 b"setAcceptsMouseMovedEvents:", True)
+
+            view = call(ctypes.c_void_p, [], target, b"contentView")
+            if view:
+                call(None, [ctypes.c_bool], view, b"setWantsLayer:", True)
+                layer = call(ctypes.c_void_p, [], view, b"layer")
+                if layer:
+                    call(None, [ctypes.c_double], layer,
+                         b"setCornerRadius:", float(radius))
+                    call(None, [ctypes.c_bool], layer,
+                         b"setMasksToBounds:", True)
+                    r, g, b = ImageColor.getrgb(border_hex)
+                    bcol = call(
+                        ctypes.c_void_p,
+                        [ctypes.c_double, ctypes.c_double,
+                         ctypes.c_double, ctypes.c_double],
+                        ns_color,
+                        b"colorWithSRGBRed:green:blue:alpha:",
+                        r / 255.0, g / 255.0, b / 255.0, 1.0)
+                    cg_col = call(ctypes.c_void_p, [], bcol, b"CGColor")
+                    call(None, [ctypes.c_double], layer,
+                         b"setBorderWidth:", 1.0)
+                    call(None, [ctypes.c_void_p], layer,
+                         b"setBorderColor:", cg_col)
+            call(None, [], target, b"invalidateShadow")
+            return True
+        except Exception:
+            return False
 
     def _popup_surface_photo(self, w, h, radius, shadow_pad=0, chroma=None,
                              bg_fill=None):
@@ -11182,53 +11362,50 @@ class App:
         for lbl, _, _ in items:
             box_h += sep_h if lbl is None else row_h
 
-        # On macOS, render as a child Canvas placed directly on self.root.
-        # This avoids all macOS Tk Aqua Toplevel/overrideredirect/transparent
-        # bugs (see-through menus, dropped <Motion> hover, and broken focus).
-        use_overlay = (sys.platform == "darwin")
+        # On macOS, use a borderless Toplevel clipped natively via NSWindow/
+        # CALayer (true transparent rounded corners + native drop shadow +
+        # opaque CARD fill, avoiding both systemTransparent see-through bugs
+        # and the solid BG square behind rounded overlay Canvas corners).
+        is_mac = (sys.platform == "darwin")
         chroma = None
         sh_pad = 0
-        pop = None
-        if use_overlay:
-            pw, ph = box_w, box_h
-            cv = tk.Canvas(self.root, width=pw, height=ph, bg=BG,
-                           highlightthickness=0, bd=0)
-            if is_sub:
-                self._card_subpop = cv
-            else:
-                self._card_pop = cv
-            bg_img = self._popup_surface_photo(
-                pw, ph, radius=px(12), shadow_pad=0, bg_fill=BG)
-        else:
-            pop = tk.Toplevel(self.root)
-            pop.overrideredirect(True)
+        mac_tag = ""
+        mac_before = self._mac_nswindow_ptrs() if is_mac else set()
+        pop = tk.Toplevel(self.root)
+        if is_mac:
+            mac_tag = f"__zlib_pop_{id(pop)}"
             try:
-                pop.attributes("-topmost", True)
+                pop.title(mac_tag)
             except tk.TclError:
                 pass
-            if is_sub:
-                self._card_subpop = pop
-            else:
-                self._card_pop = pop
-            canvas_bg = CARD
-            if sys.platform == "win32":
-                try:
-                    chroma = "#010203"
-                    pop.wm_attributes("-transparentcolor", chroma)
-                    canvas_bg = chroma
-                except tk.TclError:
-                    chroma = None
-            pop.configure(bg=canvas_bg)
-            pw = box_w + 2 * sh_pad
-            ph = box_h + 2 * sh_pad
-            cv = tk.Canvas(pop, width=pw, height=ph, bg=canvas_bg,
-                           highlightthickness=0, bd=0)
-            cv.pack(fill="both", expand=True)
+        pop.overrideredirect(True)
+        try:
+            pop.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        if is_sub:
+            self._card_subpop = pop
+        else:
+            self._card_pop = pop
+        canvas_bg = CARD
+        if sys.platform == "win32":
+            try:
+                chroma = "#010203"
+                pop.wm_attributes("-transparentcolor", chroma)
+                canvas_bg = chroma
+            except tk.TclError:
+                chroma = None
+        pop.configure(bg=canvas_bg)
+        pw = box_w + 2 * sh_pad
+        ph = box_h + 2 * sh_pad
+        cv = tk.Canvas(pop, width=pw, height=ph, bg=canvas_bg,
+                       highlightthickness=0, bd=0)
+        cv.pack(fill="both", expand=True)
+        if not is_mac:
             bg_img = self._popup_surface_photo(
                 pw, ph, radius=px(12), shadow_pad=sh_pad, chroma=chroma)
-
-        cv._bg_img = bg_img
-        cv.create_image(0, 0, image=bg_img, anchor="nw")
+            cv._bg_img = bg_img
+            cv.create_image(0, 0, image=bg_img, anchor="nw")
 
         ox, oy = sh_pad, sh_pad
         if title:
@@ -11271,33 +11448,17 @@ class App:
 
         sx = (self.root.winfo_pointerx() + 4 if x is None else x) - sh_pad
         sy = (self.root.winfo_pointery() + 4 if y is None else y) - sh_pad
-        if use_overlay:
-            root_rx = self.root.winfo_rootx()
-            root_ry = self.root.winfo_rooty()
-            rw = max(self.root.winfo_width(), pw + 16)
-            rh = max(self.root.winfo_height(), ph + 16)
-            rx = sx - root_rx
-            ry = sy - root_ry
-            if is_sub and parent_x is not None and rx + pw > rw - 8:
-                rx = (parent_x - root_rx) - box_w - px(4)
-            rx = max(8, min(rx, rw - pw - 8))
-            ry = max(8, min(ry, rh - ph - 8))
-            px_x = root_rx + rx
-            px_y = root_ry + ry
-            cv.place(x=rx, y=ry, width=pw, height=ph)
-            tk.Misc.lift(cv)
-        else:
-            sw = self.root.winfo_screenwidth()
-            sh = self.root.winfo_screenheight()
-            px_x, px_y = sx, sy
-            if is_sub and parent_x is not None and px_x + pw > sw - 12:
-                # Flip submenu to the left side of the parent menu if near edge
-                px_x = parent_x - box_w - px(4) - sh_pad
-            if px_x + pw > sw - 12:
-                px_x = sw - pw - 12
-            if px_y + ph > sh - 12:
-                px_y = sh - ph - 12
-            pop.geometry(f"{pw}x{ph}+{px_x}+{px_y}")
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        px_x, px_y = sx, sy
+        if is_sub and parent_x is not None and px_x + pw > sw - 12:
+            # Flip submenu to the left side of the parent menu if near edge
+            px_x = parent_x - box_w - px(4) - sh_pad
+        if px_x + pw > sw - 12:
+            px_x = sw - pw - 12
+        if px_y + ph > sh - 12:
+            px_y = sh - ph - 12
+        pop.geometry(f"{pw}x{ph}+{px_x}+{px_y}")
 
         active_row = [None]
         open_sub_idx = [None]
@@ -11372,10 +11533,47 @@ class App:
         cv.bind("<Motion>", lambda e: _set_active(_hit(e.x, e.y)))
         cv.bind("<Leave>", _on_leave)
         cv.bind("<Button-1>", _on_click)
-        if not use_overlay:
-            pop.update_idletasks()
-            pop.lift()
+        pop.update_idletasks()
+        pop.lift()
+        if is_mac:
+            rounded_ok = self._mac_round_toplevel(
+                mac_tag, mac_before, radius=px(12), border_hex=CARD_BORDER)
+            if not rounded_ok:
+                def _retry_mac_round():
+                    try:
+                        if not pop.winfo_exists():
+                            return
+                        if not self._mac_round_toplevel(
+                                mac_tag, mac_before, radius=px(12),
+                                border_hex=CARD_BORDER):
+                            cv.create_rectangle(
+                                0, 0, pw - 1, ph - 1,
+                                outline=CARD_BORDER, width=1)
+                    except tk.TclError:
+                        pass
+                self.root.after(15, _retry_mac_round)
+            # Poll cursor lightly while open so hover highlights never stall
+            # on borderless non-key macOS Aqua popups.
+            hover_attr = "_card_subpop_hover_job" if is_sub else "_card_pop_hover_job"
 
+            def _mac_hover_poll():
+                try:
+                    if not pop.winfo_exists():
+                        return
+                    rx = pop.winfo_pointerx() - cv.winfo_rootx()
+                    ry = pop.winfo_pointery() - cv.winfo_rooty()
+                    if 0 <= rx < pw and 0 <= ry < ph:
+                        _set_active(_hit(rx, ry))
+                    elif not (not is_sub and open_sub_idx[0] is not None):
+                        _set_active(None)
+                    setattr(self, hover_attr,
+                            self.root.after(30, _mac_hover_poll))
+                except tk.TclError:
+                    pass
+
+            setattr(self, hover_attr, self.root.after(30, _mac_hover_poll))
+            pop.bind("<Escape>", lambda _e: self._close_card_menu())
+        else:
             def _check_focus(_e=None):
                 def _do():
                     p1 = getattr(self, "_card_pop", None)
