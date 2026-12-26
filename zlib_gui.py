@@ -15,6 +15,8 @@ Build:    build_windows.bat / build_mac.sh  (PyInstaller, see README)
 """
 from collections import OrderedDict
 import concurrent.futures
+import datetime
+import email.utils
 import http.client
 import hashlib
 import html
@@ -124,6 +126,384 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 UA = zlib_anon.UA if zlib_anon else (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+DEFAULT_UPDATE_REPO = "brandonrjguth/zlib-browser"
+DEFAULT_UPDATE_API = (
+    f"https://api.github.com/repos/{DEFAULT_UPDATE_REPO}/releases/latest")
+_HEX40_RE = re.compile(r"\b([0-9a-f]{40})\b", re.I)
+_GH_REPO_URL_RE = re.compile(
+    r"^/([^/]+)/([^/]+?)(?:\.git)?(?:/releases(?:/(latest)|/tag/([^/]+))?)?/?$",
+    re.I)
+
+
+def _load_build_info():
+    """Return baked-in build metadata (commit, short_commit, built_at, repo)."""
+    cands = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        cands.append(os.path.join(meipass, "build_info.json"))
+    cands.append(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "build_info.json"))
+    for p in cands:
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    if not getattr(sys, "frozen", False):
+        try:
+            base = os.path.dirname(os.path.abspath(__file__))
+            sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=base,
+                stderr=subprocess.DEVNULL, text=True, timeout=3).strip()
+            if _HEX40_RE.fullmatch(sha):
+                return {
+                    "commit": sha.lower(),
+                    "short_commit": sha[:7].lower(),
+                    "built_at": "",
+                    "repo": DEFAULT_UPDATE_REPO,
+                    "source": True,
+                }
+        except Exception:
+            pass
+    return {"commit": "", "short_commit": "", "built_at": "",
+            "repo": DEFAULT_UPDATE_REPO}
+
+
+def _current_mac_app_bundle():
+    """Return the enclosing .app bundle path when running frozen on macOS."""
+    if sys.platform != "darwin" or not getattr(sys, "frozen", False):
+        return None
+    cur = os.path.abspath(sys.executable)
+    for _ in range(8):
+        parent = os.path.dirname(cur)
+        if cur.endswith(".app") and os.path.isdir(
+                os.path.join(cur, "Contents", "MacOS")):
+            return cur
+        if parent == cur:
+            break
+        cur = parent
+    return None
+
+
+def _parse_iso_utc(s):
+    if not s or not isinstance(s, str):
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(s.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(datetime.timezone.utc)
+    except ValueError:
+        return None
+
+
+def _fmt_short_date(dt):
+    if not dt:
+        return ""
+    return dt.strftime("%Y-%m-%d")
+
+
+def _resolve_update_source(custom_url=""):
+    """Normalize blank/custom update URL into ('github_api'|'direct_zip', url)."""
+    raw = (custom_url or "").strip()
+    if not raw:
+        return "github_api", DEFAULT_UPDATE_API
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValueError("Update URL must be a valid https:// URL.")
+    host = parsed.netloc.lower()
+    if host == "api.github.com" and "/releases" in parsed.path.lower():
+        return "github_api", raw
+    if host in ("github.com", "www.github.com"):
+        m = _GH_REPO_URL_RE.match(parsed.path)
+        if m:
+            owner, repo, _latest, tag = m.groups()
+            if tag:
+                return (
+                    "github_api",
+                    f"https://api.github.com/repos/{owner}/{repo}/releases/tags/"
+                    f"{urllib.parse.quote(tag, safe='')}",
+                )
+            return (
+                "github_api",
+                f"https://api.github.com/repos/{owner}/{repo}/releases/latest",
+            )
+    return "direct_zip", raw
+
+
+def _pick_macos_zip_asset(assets):
+    zips = [
+        a for a in (assets or [])
+        if isinstance(a, dict)
+        and str(a.get("name") or "").lower().endswith(".zip")
+        and str(a.get("browser_download_url") or "").startswith("https://")
+    ]
+    if not zips:
+        return None
+    for a in zips:
+        if a.get("name", "").lower() == "z-library-browser-macos.zip":
+            return a
+    for a in zips:
+        nm = a.get("name", "").lower()
+        if any(tok in nm for tok in ("mac", "darwin", "osx")):
+            return a
+    return zips[0]
+
+
+def _check_for_app_update(custom_url="", build_info=None,
+                          last_installed_sig=""):
+    """Query GitHub Releases API or a direct HTTPS .zip URL and return status."""
+    binfo = build_info if isinstance(build_info, dict) else _load_build_info()
+    local_commit = (binfo.get("commit") or "").strip().lower()
+    local_dt = _parse_iso_utc(binfo.get("built_at"))
+    kind, url = _resolve_update_source(custom_url)
+    hdrs = {"User-Agent": "Z-Library-Browser-Updater"}
+
+    if kind == "github_api":
+        req = urllib.request.Request(
+            url, headers={**hdrs, "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(data, dict):
+            raise RuntimeError("Unexpected GitHub release response.")
+        asset = _pick_macos_zip_asset(data.get("assets"))
+        if not asset:
+            raise RuntimeError("No macOS .zip asset found in that release.")
+        dl_url = asset["browser_download_url"]
+        body = data.get("body") or ""
+        m = _HEX40_RE.search(body)
+        remote_commit = m.group(1).lower() if m else ""
+        if not remote_commit:
+            tc = str(data.get("target_commitish") or "").strip().lower()
+            if _HEX40_RE.fullmatch(tc):
+                remote_commit = tc
+        remote_dt = (
+            _parse_iso_utc(asset.get("updated_at"))
+            or _parse_iso_utc(data.get("published_at"))
+            or _parse_iso_utc(data.get("created_at"))
+        )
+        raw_digest = str(asset.get("digest") or "").strip().lower()
+        sha256 = raw_digest.split(":", 1)[1] if raw_digest.startswith("sha256:") else ""
+        tag = str(data.get("tag_name") or "latest")
+        sig = (
+            f"gh|{dl_url}|{remote_commit}|{sha256}|"
+            f"{asset.get('updated_at') or data.get('published_at') or ''}"
+        )
+        if remote_commit:
+            label = f"{tag} ({remote_commit[:7]})"
+        else:
+            label = tag
+        if remote_dt:
+            label = f"{label} · {_fmt_short_date(remote_dt)}"
+
+        if local_commit and remote_commit:
+            if remote_commit == local_commit:
+                available = False
+            elif (remote_dt and local_dt and remote_dt <= local_dt
+                  and tag.lower() == "latest"):
+                available = False
+            else:
+                available = True
+        elif last_installed_sig and sig == last_installed_sig:
+            available = False
+        elif remote_dt and local_dt:
+            available = remote_dt > local_dt
+        else:
+            available = (sig != last_installed_sig)
+
+        return {
+            "available": available,
+            "source_kind": kind,
+            "download_url": dl_url,
+            "asset_name": asset.get("name") or "Z-Library-Browser-macOS.zip",
+            "size": int(asset.get("size") or 0),
+            "sha256": sha256,
+            "commit": remote_commit,
+            "label": label,
+            "signature": sig,
+            "detail": (f"Update available: {label}" if available
+                       else f"Up to date — {label}"),
+        }
+
+    # Direct HTTPS .zip URL: inspect ETag / Last-Modified / Content-Length
+    req = urllib.request.Request(url, headers=hdrs, method="HEAD")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            resp_hdrs = resp.headers
+    except urllib.error.HTTPError as e:
+        if e.code not in (403, 405):
+            raise
+        req = urllib.request.Request(
+            url, headers={**hdrs, "Range": "bytes=0-0"}, method="GET")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            resp_hdrs = resp.headers
+    etag = (resp_hdrs.get("ETag") or "").strip()
+    last_mod = (resp_hdrs.get("Last-Modified") or "").strip()
+    clen = (resp_hdrs.get("Content-Length") or "").strip()
+    remote_dt = None
+    if last_mod:
+        try:
+            remote_dt = email.utils.parsedate_to_datetime(last_mod)
+            if remote_dt.tzinfo is None:
+                remote_dt = remote_dt.replace(tzinfo=datetime.timezone.utc)
+            remote_dt = remote_dt.astimezone(datetime.timezone.utc)
+        except (TypeError, ValueError):
+            remote_dt = None
+    size = int(clen) if clen.isdigit() else 0
+    sig = f"url|{url}|{etag}|{last_mod}|{clen}"
+    date_txt = _fmt_short_date(remote_dt)
+    label = f"custom build · {date_txt}" if date_txt else "custom build"
+    if last_installed_sig and sig == last_installed_sig:
+        available = False
+    elif remote_dt and local_dt:
+        available = remote_dt > local_dt
+    else:
+        available = bool(etag or last_mod or size) and (sig != last_installed_sig)
+    return {
+        "available": available,
+        "source_kind": kind,
+        "download_url": url,
+        "asset_name": os.path.basename(urllib.parse.urlparse(url).path)
+                      or "Z-Library-Browser-macOS.zip",
+        "size": size,
+        "sha256": "",
+        "commit": "",
+        "label": label,
+        "signature": sig,
+        "detail": (f"Update available: {label}" if available
+                   else f"Up to date — {label}"),
+    }
+
+
+def _find_extracted_app(extract_dir):
+    for root_dir, dirs, _files in os.walk(extract_dir):
+        for d in sorted(dirs):
+            if d.lower() == "z-library browser.app":
+                cand = os.path.join(root_dir, d)
+                if os.path.isdir(os.path.join(cand, "Contents", "MacOS")):
+                    return cand
+        for d in sorted(dirs):
+            if d.endswith(".app"):
+                cand = os.path.join(root_dir, d)
+                if os.path.isdir(os.path.join(cand, "Contents", "MacOS")):
+                    return cand
+    return None
+
+
+def _spawn_macos_app_updater(info, progress_cb=None):
+    """Download, verify, extract (no quarantine), and launch a detached helper
+    that swaps the running .app bundle and reopens it."""
+    target_app = _current_mac_app_bundle()
+    if not target_app:
+        raise RuntimeError(
+            "In-app install only works when running the packaged macOS .app.")
+    dl_url = str(info.get("download_url") or "")
+    if not dl_url.startswith("https://"):
+        raise ValueError("Update download URL must use https://.")
+    parent_dir = os.path.dirname(target_app)
+    if not os.access(parent_dir, os.W_OK):
+        raise PermissionError(
+            f"No write permission in {parent_dir}. Move the app to a writable "
+            "folder like ~/Applications to auto-update.")
+
+    tmp_dir = tempfile.mkdtemp(prefix=".zlib_update_", dir=parent_dir)
+    try:
+        zip_path = os.path.join(tmp_dir, "update.zip")
+        extract_dir = os.path.join(tmp_dir, "extracted")
+        os.makedirs(extract_dir, exist_ok=True)
+        expected_sha = (info.get("sha256") or "").strip().lower()
+        hasher = hashlib.sha256()
+        total = int(info.get("size") or 0)
+        done = 0
+        req = urllib.request.Request(
+            dl_url, headers={"User-Agent": "Z-Library-Browser-Updater"})
+        with urllib.request.urlopen(req, timeout=60) as resp, \
+                open(zip_path, "wb") as out:
+            if not total:
+                cl = resp.headers.get("Content-Length") or ""
+                if cl.isdigit():
+                    total = int(cl)
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                out.write(chunk)
+                hasher.update(chunk)
+                done += len(chunk)
+                if progress_cb:
+                    progress_cb(done, total)
+
+        if expected_sha and hasher.hexdigest().lower() != expected_sha:
+            raise RuntimeError(
+                "Downloaded update failed SHA-256 verification.")
+
+        res = subprocess.run(
+            ["/usr/bin/ditto", "-x", "-k", zip_path, extract_dir],
+            capture_output=True, text=True, timeout=120)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"Failed to extract update: {(res.stderr or res.stdout).strip()}")
+
+        new_app = _find_extracted_app(extract_dir)
+        if not new_app:
+            raise RuntimeError(
+                "Downloaded archive does not contain a valid .app bundle.")
+
+        # Clear any quarantine attribute if present so Gatekeeper won't prompt.
+        subprocess.run(
+            ["/usr/bin/xattr", "-dr", "com.apple.quarantine", new_app],
+            capture_output=True, timeout=30)
+
+        # Ensure the extracted bundle's signature structure is intact.
+        vfy = subprocess.run(
+            ["/usr/bin/codesign", "--verify", "--deep", "--strict", new_app],
+            capture_output=True, text=True, timeout=60)
+        if vfy.returncode != 0:
+            raise RuntimeError(
+                "Downloaded app bundle failed signature check.")
+
+        script_path = os.path.join(tmp_dir, "apply_update.sh")
+        script = (
+            "#!/bin/sh\n"
+            "PID=\"$1\"\n"
+            "NEW_APP=\"$2\"\n"
+            "TARGET_APP=\"$3\"\n"
+            "BACKUP_APP=\"${TARGET_APP}.bak\"\n"
+            "TMP_DIR=\"$4\"\n"
+            "while kill -0 \"$PID\" 2>/dev/null; do\n"
+            "  sleep 0.2\n"
+            "done\n"
+            "rm -rf \"$BACKUP_APP\"\n"
+            "if [ -d \"$TARGET_APP\" ]; then\n"
+            "  mv \"$TARGET_APP\" \"$BACKUP_APP\" || { rm -rf \"$TMP_DIR\"; exit 1; }\n"
+            "fi\n"
+            "if mv \"$NEW_APP\" \"$TARGET_APP\"; then\n"
+            "  rm -rf \"$BACKUP_APP\"\n"
+            "  /usr/bin/xattr -dr com.apple.quarantine \"$TARGET_APP\" 2>/dev/null || true\n"
+            "  /usr/bin/open -n \"$TARGET_APP\"\n"
+            "else\n"
+            "  if [ -d \"$BACKUP_APP\" ]; then\n"
+            "    mv \"$BACKUP_APP\" \"$TARGET_APP\"\n"
+            "  fi\n"
+            "fi\n"
+            "rm -rf \"$TMP_DIR\"\n"
+        )
+        with open(script_path, "w", encoding="utf-8", newline="\n") as sf:
+            sf.write(script)
+        os.chmod(script_path, 0o700)
+        subprocess.Popen(
+            ["/bin/sh", script_path, str(os.getpid()),
+             new_app, target_app, tmp_dir],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
 DOMAIN = os.environ.get("ZLIB_DOMAIN",
                         zlib_anon.DEFAULT_DOMAIN if zlib_anon else "z-lib.gl")
 # Verified working Z-Library mirrors (tested against /popular markup)
@@ -5018,10 +5398,11 @@ class Pill:
     """Rounded pill button / chip drawn on a canvas."""
 
     def __init__(self, parent, text, command=None, kind="chip", height=30,
-                 bg=None):
+                 bg=None, enabled=True):
         self.command = command
         self.kind = kind
         self.active = False
+        self.enabled = bool(enabled)
         self._hover = False
         self.text = text
         self.h = px(height)
@@ -5030,15 +5411,23 @@ class Pill:
         self._font = tkfont.nametofont(self._fname)
         self._pad = px(34 if kind != "chip" else 28)
         self.w = max(px(50), self._font.measure(text) + self._pad)
-        self.cv = tk.Canvas(parent, width=self.w, height=self.h, bg=self._bg,
-                            highlightthickness=0, bd=0, cursor="hand2")
+        self.cv = tk.Canvas(
+            parent, width=self.w, height=self.h, bg=self._bg,
+            highlightthickness=0, bd=0,
+            cursor="hand2" if self.enabled else "")
         self._draw()
-        self.cv.bind("<Button-1>", lambda e: self.command and self.command())
+        self.cv.bind("<Button-1>", self._on_click)
         self.cv.bind("<Enter>", lambda e: self._set_hover(True))
         self.cv.bind("<Leave>", lambda e: self._set_hover(False))
         LIVE_PILLS.append(self)
 
+    def _on_click(self, _e=None):
+        if self.enabled and self.command:
+            self.command()
+
     def _set_hover(self, on):
+        if not self.enabled:
+            on = False
         if self._hover != on:
             self._hover = on
             self._draw()
@@ -5052,8 +5441,13 @@ class Pill:
         cv = self.cv
         cv.delete("all")
         w, h = self.w, self.h
-        accent = self.active or self.kind == "primary"
-        if accent:
+        if not self.enabled:
+            fill = CHIP
+            outline = BORDER
+            text_fg = FG3
+            fname = self._fname
+            line = 1
+        elif self.active or self.kind == "primary":
             fill = ACCENT_HOVER if self._hover else ACCENT
             outline = None
             text_fg = ACCENT_FG
@@ -5072,6 +5466,16 @@ class Pill:
 
     def set_active(self, active):
         self.active = active
+        self._draw()
+
+    def set_enabled(self, enabled):
+        self.enabled = bool(enabled)
+        if not self.enabled:
+            self._hover = False
+        try:
+            self.cv.configure(cursor="hand2" if self.enabled else "")
+        except tk.TclError:
+            pass
         self._draw()
 
 
@@ -5114,6 +5518,7 @@ class SplitPill:
                 self.on_menu(self.cv)
         elif self.on_main:
             self.on_main()
+        return "break"
 
     def resize(self):
         self._main_w = max(px(72), self._font.measure(self.text) + self._pad)
@@ -5815,6 +6220,17 @@ class App:
             self.session.domain = saved_mirror
         apply_theme(prefs.get("theme", "library"))
         self.show_kindle_email = bool(prefs.get("show_kindle_email", False))
+        self.update_url = str(prefs.get("update_url") or "").strip()
+        self._update_installed_sig = str(
+            prefs.get("update_installed_sig") or "").strip()
+        self._build_info = _load_build_info()
+        self._pending_update = None
+        self._update_busy = False
+        self._update_status_text = (
+            "Click Check for updates"
+            if _current_mac_app_bundle()
+            else "Check works here; in-app install is macOS .app only")
+        self._update_status_color = FG3
         self.glm_enabled = bool(prefs.get("glm_enabled", False))
         self._glm_busy = False
         self._glm_seq = 0
@@ -7257,9 +7673,163 @@ class App:
                        "text": f"'{title}': {msg}"})
         self.run(work)
 
+    def _build_version_text(self):
+        bi = getattr(self, "_build_info", None) or {}
+        sc = (bi.get("short_commit") or "").strip()
+        dt = _parse_iso_utc(bi.get("built_at"))
+        if sc and dt:
+            return f"Build {sc} · {_fmt_short_date(dt)}"
+        if sc:
+            return f"Source {sc}" if bi.get("source") else f"Build {sc}"
+        return "Local build"
+
+    def _refresh_update_controls(self):
+        lbl = getattr(self, "_update_status_lbl", None)
+        if lbl is not None:
+            try:
+                if lbl.winfo_exists():
+                    lbl.configure(text=self._update_status_text,
+                                  fg=self._update_status_color)
+            except tk.TclError:
+                pass
+        chk_pill = getattr(self, "_update_check_pill", None)
+        if chk_pill is not None:
+            try:
+                if chk_pill.cv.winfo_exists():
+                    chk_pill.set_enabled(not self._update_busy)
+            except tk.TclError:
+                pass
+        inst_pill = getattr(self, "_update_install_pill", None)
+        if inst_pill is not None:
+            try:
+                if inst_pill.cv.winfo_exists():
+                    can_install = (
+                        not self._update_busy
+                        and self._pending_update is not None
+                        and bool(self._pending_update.get("available"))
+                        and _current_mac_app_bundle() is not None
+                    )
+                    inst_pill.set_enabled(can_install)
+            except tk.TclError:
+                pass
+
+    def _save_update_url(self, _e=None):
+        var = getattr(self, "_update_url_var", None)
+        raw = var.get().strip() if var is not None else self.update_url
+        if raw:
+            try:
+                _resolve_update_source(raw)
+            except ValueError as err:
+                self._update_status_text = str(err)
+                self._update_status_color = RED
+                self._pending_update = None
+                self._refresh_update_controls()
+                return False
+        changed = (raw != self.update_url)
+        self.update_url = raw
+        if changed:
+            self._pending_update = None
+            self._update_status_text = (
+                "URL saved — click Check for updates"
+                if raw else "Using default GitHub release — click Check for updates")
+            self._update_status_color = FG2
+        self._save_prefs()
+        self._refresh_update_controls()
+        return True
+
+    def _clear_update_url(self):
+        self.update_url = ""
+        self._pending_update = None
+        var = getattr(self, "_update_url_var", None)
+        if var is not None:
+            var.set("")
+        self._update_status_text = "Using default GitHub release — click Check for updates"
+        self._update_status_color = FG2
+        self._save_prefs()
+        self._refresh_update_controls()
+
+    def _on_update_url_edited(self, *_args):
+        var = getattr(self, "_update_url_var", None)
+        if var is None:
+            return
+        if var.get().strip() != self.update_url and self._pending_update is not None:
+            self._pending_update = None
+            self._update_status_text = "URL changed — save & check again"
+            self._update_status_color = FG3
+            self._refresh_update_controls()
+
+    def _check_updates(self):
+        if self._update_busy:
+            return
+        if getattr(self, "_update_url_var", None) is not None:
+            if not self._save_update_url():
+                return
+        self._update_busy = True
+        self._pending_update = None
+        self._update_status_text = "Checking for updates…"
+        self._update_status_color = FG2
+        self._refresh_update_controls()
+        url = self.update_url
+        binfo = dict(self._build_info)
+        last_sig = self._update_installed_sig
+
+        def work():
+            try:
+                res = _check_for_app_update(
+                    url, build_info=binfo, last_installed_sig=last_sig)
+                self.post({"t": "update_checked", "info": res})
+            except Exception as e:
+                self.post({"t": "update_error",
+                           "text": f"Update check failed: {e}"})
+        self.run(work)
+
+    def _install_update(self):
+        if self._update_busy:
+            return
+        info = self._pending_update
+        if not info or not info.get("available"):
+            self._update_status_text = "Already up to date — check first."
+            self._update_status_color = FG3
+            self._refresh_update_controls()
+            return
+        if not _current_mac_app_bundle():
+            self._update_status_text = (
+                "Update is available, but in-app install is macOS .app only.")
+            self._update_status_color = FG2
+            self._refresh_update_controls()
+            return
+        self._update_busy = True
+        self._update_status_text = f"Downloading {info.get('label') or 'update'}…"
+        self._update_status_color = FG2
+        self._refresh_update_controls()
+        self.set_status("Downloading update…", FG2)
+
+        def work():
+            try:
+                last_pct = [-1]
+
+                def on_prog(done, total):
+                    pct = int(done * 100 / total) if total else -1
+                    if pct != last_pct[0]:
+                        last_pct[0] = pct
+                        self.post({"t": "progress", "done": done, "total": total})
+
+                _spawn_macos_app_updater(info, progress_cb=on_prog)
+                self.post({"t": "update_ready_restart", "info": info})
+            except Exception as e:
+                self.post({"t": "progress_done"})
+                self.post({"t": "update_error",
+                           "text": f"Update failed: {e}"})
+        self.run(work)
+
     def _reset_prefs(self):
         self.downloads_dir = DOWNLOADS_DIR
         self.show_kindle_email = False
+        self.update_url = ""
+        self._pending_update = None
+        if getattr(self, "_update_url_var", None) is not None:
+            self._update_url_var.set("")
+        self._refresh_update_controls()
         self.glm_enabled = False
         self.kindle_usb_format = "kfx"
         self.calibre_auto_add = False
@@ -7475,6 +8045,8 @@ class App:
                            "mirror": self.session.domain,
                            "custom_mirrors": self.custom_mirrors,
                            "show_kindle_email": self.show_kindle_email,
+                           "update_url": self.update_url,
+                           "update_installed_sig": self._update_installed_sig,
                            "glm_enabled": self.glm_enabled,
                            "kindle_usb_format": self.kindle_usb_format,
                            "calibre_auto_add": self.calibre_auto_add,
@@ -8068,6 +8640,58 @@ class App:
             gb.inner, text=self._glm_summary_text(), bg=CARD, fg=FG2,
             font="zf9", anchor="w")
         self._glm_acct_lbl.pack(fill="x", padx=px(10), pady=(px(2), px(10)))
+
+        # Updates (macOS in-app updater pulling from GitHub latest release or custom URL)
+        ub = Panel(sw, px(176))
+        ub.pack(fill="x", pady=(0, px(14)))
+        uhead = tk.Frame(ub.inner, bg=CARD)
+        uhead.pack(fill="x", padx=px(10), pady=(px(10), px(4)))
+        tk.Label(uhead, text="Updates", bg=CARD, fg=FG,
+                 font="zf12b", anchor="w").pack(side="left")
+        tk.Label(uhead, text=self._build_version_text(), bg=CARD, fg=FG3,
+                 font="zf9", anchor="e").pack(side="right")
+
+        urow = tk.Frame(ub.inner, bg=CARD)
+        urow.pack(fill="x", padx=px(10), pady=(px(4), px(6)))
+        self._update_check_pill = Pill(
+            urow, "Check for updates", self._check_updates,
+            kind="secondary", height=30, bg=CARD)
+        self._update_check_pill.cv.pack(side="left")
+        self._update_install_pill = Pill(
+            urow, "Download & install", self._install_update,
+            kind="primary", height=30, bg=CARD, enabled=False)
+        self._update_install_pill.cv.pack(side="left", padx=(px(8), 0))
+        self._update_status_lbl = tk.Label(
+            urow, text=self._update_status_text, bg=CARD,
+            fg=self._update_status_color, font="zf9", anchor="w")
+        self._update_status_lbl.pack(side="left", padx=(px(12), 0))
+
+        urlrow = tk.Frame(ub.inner, bg=CARD)
+        urlrow.pack(fill="x", padx=px(10), pady=(px(4), px(4)))
+        tk.Label(urlrow, text="Custom URL:", bg=CARD, fg=FG,
+                 font="zf10b").pack(side="left", padx=(0, px(8)))
+        self._update_url_var = tk.StringVar(value=self.update_url)
+        self._update_url_var.trace_add("write", self._on_update_url_edited)
+        u_box = tk.Frame(urlrow, bg=INPUT, highlightbackground=INPUT_BORDER,
+                         highlightthickness=1)
+        u_box.pack(side="left", fill="x", expand=True, padx=(0, px(8)))
+        u_ent = self._make_entry(
+            u_box, textvariable=self._update_url_var, font="zf9")
+        u_ent.pack(fill="x", expand=True, padx=px(8), pady=px(5))
+        u_ent.bind("<Return>", self._save_update_url)
+        Pill(urlrow, "Save", self._save_update_url,
+             kind="secondary", height=28, bg=CARD).cv.pack(
+                 side="left", padx=(0, px(6)))
+        Pill(urlrow, "Reset", self._clear_update_url,
+             kind="secondary", height=28, bg=CARD).cv.pack(side="left")
+
+        tk.Label(
+            ub.inner,
+            text=(f"Leave blank for GitHub latest release ({DEFAULT_UPDATE_REPO}). "
+                  "Accepts a GitHub repo/release URL or direct HTTPS .zip URL."),
+            bg=CARD, fg=FG3, font="zf9", anchor="w").pack(
+                fill="x", padx=px(10), pady=(px(2), px(10)))
+        self._refresh_update_controls()
 
         rb = Pill(sw, "Reset to defaults", self._reset_prefs,
                   kind="secondary", height=32)
@@ -8926,6 +9550,37 @@ class App:
             self._update_usb_badge()
         elif t == "toast":
             self._show_toast(ev["text"], is_error=bool(ev.get("error")))
+        elif t == "update_checked":
+            self._update_busy = False
+            info = ev["info"]
+            if info.get("available"):
+                self._pending_update = info
+                self._update_status_text = info.get("detail") or "Update available"
+                if not _current_mac_app_bundle():
+                    self._update_status_text += " (install is macOS .app only)"
+                self._update_status_color = ACCENT
+            else:
+                self._pending_update = None
+                self._update_status_text = info.get("detail") or "Up to date"
+                self._update_status_color = FG2
+            self._refresh_update_controls()
+        elif t == "update_error":
+            self._update_busy = False
+            self._update_status_text = ev["text"]
+            self._update_status_color = RED
+            self._refresh_update_controls()
+            self.set_status(ev["text"], RED)
+        elif t == "update_ready_restart":
+            info = ev.get("info") or {}
+            sig = (info.get("signature") or "").strip()
+            if sig:
+                self._update_installed_sig = sig
+                self._save_prefs()
+            self._update_status_text = "Restarting to finish update…"
+            self._update_status_color = ACCENT
+            self._refresh_update_controls()
+            self.set_status("Restarting to apply update…", FG)
+            self.root.after(150, self.root.destroy)
         elif t == "fetch_epub":
             self.download_smart({"title": ev["title"],
                                  "author": ev.get("author", ""),
@@ -10509,7 +11164,6 @@ class App:
             self._close_sub_menu()
         else:
             self._close_card_menu()
-            self._card_pop_t = time.monotonic()
         title = trunc(title or "", 30)
         f_title = tkfont.nametofont("zf9b")
         f_item = tkfont.nametofont("zf10")
@@ -10741,6 +11395,8 @@ class App:
                 pass
             pop.bind("<FocusOut>", _check_focus)
             pop.bind("<Escape>", lambda _e: self._close_card_menu())
+        if not is_sub:
+            self._card_pop_t = time.monotonic()
 
     def _open_card_menu(self, b, kind):
         """Right-click curved popover menu for Home, Library, & Device books."""

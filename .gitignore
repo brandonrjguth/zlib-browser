@@ -19,6 +19,7 @@ downloads/
 .zlib_account.json
 .glm_config.json
 kindle.json
+build_info.json
 crash.log
 
 # Unrelated local CLI binary
