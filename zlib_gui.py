@@ -427,12 +427,16 @@ def _resolve_font_families(root):
                                  "Segoe UI Semibold", fallback=None)
         FONT_DISPLAY_SERIF = pick("Georgia", "Cambria", fallback=None)
     elif sys.platform == "darwin":
-        FONT_NAME = pick("SF Pro Text", "Helvetica Neue", "Helvetica",
+        # Tk's families() often omits "SF Pro Text"/"SF Pro Display" on macOS;
+        # .AppleSystemUIFont resolves directly to native San Francisco.
+        FONT_NAME = pick(".AppleSystemUIFont", "SF Pro Text",
+                         "Helvetica Neue", "Helvetica",
                          fallback="Helvetica")
         FONT_SEMI = None
-        FONT_DISPLAY_SANS = pick("SF Pro Display", "Helvetica Neue",
-                                 fallback=FONT_NAME)
-        FONT_DISPLAY_SERIF = pick("Georgia", "New York", fallback=None)
+        FONT_DISPLAY_SANS = pick(".AppleSystemUIFont", "SF Pro Display",
+                                 "Helvetica Neue", fallback=FONT_NAME)
+        FONT_DISPLAY_SERIF = pick("Georgia", "New York", "Baskerville",
+                                  fallback=None)
     else:
         FONT_NAME = pick("Inter", "Cantarell", "Noto Sans", "DejaVu Sans",
                          fallback="Helvetica")
@@ -6157,7 +6161,7 @@ class App:
         self._search_bg_item = cv.create_image(
             0, 0, image=self._search_img, anchor="nw")
         self.search_entry = tk.Entry(cv, bg=INPUT, fg=FG, insertbackground=FG,
-                                     relief="flat", bd=0,
+                                     relief="flat", bd=0, highlightthickness=0,
                                      font="zf11")
         cv.create_window(px(18), px(pill_h) / 2, window=self.search_entry,
                          anchor="w", width=px(pill_w) - px(64))
@@ -6711,6 +6715,7 @@ class App:
             var = tk.StringVar(value=init_val)
             ent = tk.Entry(row, textvariable=var, bg=INPUT, fg=FG,
                            insertbackground=FG, relief="flat", bd=0,
+                           highlightthickness=0,
                            font="zf10", show="•" if secret else "")
             ent.pack(side="left", fill="x", expand=True,
                      padx=px(10), pady=px(6))
@@ -6816,7 +6821,8 @@ class App:
                         highlightthickness=1)
         f_rn.pack(side="left", padx=(0, px(6)))
         e_rn = tk.Entry(f_rn, textvariable=v_rname, width=13, bg=INPUT, fg=FG,
-                        insertbackground=FG, relief="flat", bd=0, font="zf9")
+                        insertbackground=FG, relief="flat", bd=0,
+                        highlightthickness=0, font="zf9")
         e_rn.pack(padx=px(8), pady=px(5))
         e_rn.insert(0, "Nickname")
         e_rn.configure(fg=FG3)
@@ -6842,7 +6848,8 @@ class App:
                         highlightthickness=1)
         f_re.pack(side="left", fill="x", expand=True, padx=(0, px(8)))
         e_re = tk.Entry(f_re, textvariable=v_remail, bg=INPUT, fg=FG,
-                        insertbackground=FG, relief="flat", bd=0, font="zf9")
+                        insertbackground=FG, relief="flat", bd=0,
+                        highlightthickness=0, font="zf9")
         e_re.pack(fill="x", expand=True, padx=px(8), pady=px(5))
         e_re.insert(0, "name@kindle.com")
         e_re.configure(fg=FG3)
@@ -7312,6 +7319,7 @@ class App:
             var = tk.StringVar(value=init_val)
             ent = tk.Entry(row, textvariable=var, bg=INPUT, fg=FG,
                            insertbackground=FG, relief="flat", bd=0,
+                           highlightthickness=0,
                            font="zf10", show="•" if secret else "")
             ent.pack(side="left", fill="x", expand=True,
                      padx=px(10), pady=px(7))
@@ -7666,7 +7674,8 @@ class App:
         self._ai_prompt_var = tk.StringVar(value=self._glm_prompt_text)
         self._ai_prompt_ent = tk.Entry(
             ap_cv, textvariable=self._ai_prompt_var, bg=INPUT, fg=FG,
-            insertbackground=FG, relief="flat", bd=0, font="zf11")
+            insertbackground=FG, relief="flat", bd=0,
+            highlightthickness=0, font="zf11")
         self._ai_ask_pill = Pill(
             ap_cv, "Ask AI", self._glm_ask, kind="primary", height=32, bg=INPUT)
         ap_ent_win = ap_cv.create_window(
@@ -9070,6 +9079,7 @@ class App:
             row.pack(fill="x")
             ent = tk.Entry(row, textvariable=var, bg=INPUT, fg=FG,
                            insertbackground=FG, relief="flat", bd=0,
+                           highlightthickness=0,
                            font="zf10", show="•" if secret else "")
             ent.pack(side="left", fill="x", expand=True,
                      padx=px(10), pady=px(6))
@@ -10406,11 +10416,13 @@ class App:
             sh = sh.filter(ImageFilter.GaussianBlur(radius=px(4)))
             out = Image.alpha_composite(sh, out)
         elif chroma is None:
-            # Opaque fallback (macOS): avoid -transparent/systemTransparent
-            # which makes the entire popover see-through on modern Tk/macOS.
+            # Solid opaque surface for macOS floating popover (no alpha holes)
             solid = Image.new("RGBA", (w, h), fc)
             sd = ImageDraw.Draw(solid)
-            sd.rectangle([0, 0, w - 1, h - 1], outline=oc, width=1)
+            sd.rounded_rectangle(
+                [0, 0, w - 1, h - 1],
+                radius=max(0, min(radius, px(10))),
+                fill=fc, outline=oc, width=1)
             out = solid
         elif chroma is not None:
             # Windows -transparentcolor: composite semi-transparent edge pixels
@@ -10461,8 +10473,20 @@ class App:
             box_h += sep_h if lbl is None else row_h
 
         pop = tk.Toplevel(self.root)
-        pop.overrideredirect(True)
-        pop.attributes("-topmost", True)
+        mac_styled = False
+        if sys.platform == "darwin":
+            try:
+                pop.tk.call("::tk::unsupported::MacWindowStyle", "style",
+                            pop._w, "help", "noActivates")
+                mac_styled = True
+            except tk.TclError:
+                mac_styled = False
+        if not mac_styled:
+            pop.overrideredirect(True)
+        try:
+            pop.attributes("-topmost", True)
+        except tk.TclError:
+            pass
         if is_sub:
             self._card_subpop = pop
         else:
@@ -10620,9 +10644,14 @@ class App:
                 self._close_card_menu()
                 cmd()
 
+        cv.bind("<Enter>", lambda e: _set_active(_hit(e.x, e.y)))
         cv.bind("<Motion>", lambda e: _set_active(_hit(e.x, e.y)))
         cv.bind("<Leave>", _on_leave)
         cv.bind("<Button-1>", _on_click)
+        pop.bind("<Motion>", lambda e: _set_active(_hit(
+            e.x_root - cv.winfo_rootx(), e.y_root - cv.winfo_rooty())))
+        pop.update_idletasks()
+        pop.lift()
 
         def _check_focus(_e=None):
             def _do():
@@ -10926,6 +10955,7 @@ class App:
             var = tk.StringVar(value=initial or "")
             ent = tk.Entry(box, textvariable=var, bg=INPUT, fg=FG,
                            insertbackground=FG, relief="flat", bd=0,
+                           highlightthickness=0,
                            font="zf11", width=44)
             ent.pack(fill="x", padx=px(10), pady=px(7))
             return var, ent
@@ -11036,7 +11066,8 @@ class App:
         init_q = f"{entry.get('title', '')} {entry.get('author', '')}".strip()
         q_var = tk.StringVar(value=init_q)
         q_ent = tk.Entry(scv, textvariable=q_var, bg=INPUT, fg=FG,
-                         insertbackground=FG, relief="flat", bd=0, font="zf10")
+                         insertbackground=FG, relief="flat", bd=0,
+                         highlightthickness=0, font="zf10")
         scv_state = {"bg_item": None, "ent_win": None, "img": None}
 
         def _redraw_search(e):
