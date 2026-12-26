@@ -10395,7 +10395,7 @@ class App:
         out = img.resize((w, h), Image.LANCZOS)
 
         if shadow_pad > 0 and chroma is None:
-            # macOS systemTransparent: composite real soft shadow behind box
+            # Soft shadow behind box when transparent window is active
             sh = Image.new("RGBA", (w, h), (0, 0, 0, 0))
             sd = ImageDraw.Draw(sh)
             sr, sg, sb = ImageColor.getrgb(SHADOW)
@@ -10405,6 +10405,13 @@ class App:
                 radius=radius, fill=(sr, sg, sb, min(110, SHADOW_ALPHA * 2)))
             sh = sh.filter(ImageFilter.GaussianBlur(radius=px(4)))
             out = Image.alpha_composite(sh, out)
+        elif chroma is None:
+            # Opaque fallback (macOS): avoid -transparent/systemTransparent
+            # which makes the entire popover see-through on modern Tk/macOS.
+            solid = Image.new("RGBA", (w, h), fc)
+            sd = ImageDraw.Draw(solid)
+            sd.rectangle([0, 0, w - 1, h - 1], outline=oc, width=1)
+            out = solid
         elif chroma is not None:
             # Windows -transparentcolor: composite semi-transparent edge pixels
             # onto CARD_BORDER so there is zero chroma fringe, and map only
@@ -10465,10 +10472,13 @@ class App:
         sh_pad = 0
         canvas_bg = CARD
         if sys.platform == "darwin":
+            # Avoid wm_attributes("-transparent", True) + systemTransparent:
+            # on modern macOS Tk Aqua it renders the entire context menu
+            # see-through. Use a crisp solid CARD surface instead.
+            canvas_bg = CARD
+            sh_pad = 0
             try:
-                pop.wm_attributes("-transparent", True)
-                canvas_bg = "systemTransparent"
-                sh_pad = px(6)
+                pop.attributes("-alpha", 1.0)
             except tk.TclError:
                 pass
         elif sys.platform == "win32":
