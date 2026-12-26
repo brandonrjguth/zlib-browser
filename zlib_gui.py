@@ -427,14 +427,17 @@ def _resolve_font_families(root):
                                  "Segoe UI Semibold", fallback=None)
         FONT_DISPLAY_SERIF = pick("Georgia", "Cambria", fallback=None)
     elif sys.platform == "darwin":
-        # Tk's families() often omits "SF Pro Text"/"SF Pro Display" on macOS;
-        # .AppleSystemUIFont resolves directly to native San Francisco.
-        FONT_NAME = pick(".AppleSystemUIFont", "SF Pro Text",
-                         "Helvetica Neue", "Helvetica",
-                         fallback="Helvetica")
+        # Tk's families() omits hidden dot-prefixed system fonts like
+        # ".AppleSystemUIFont" (native San Francisco), so query TkDefaultFont
+        # directly instead of checking membership in tkfont.families().
+        sys_fam = ""
+        try:
+            sys_fam = tkfont.nametofont("TkDefaultFont").actual("family") or ""
+        except Exception:
+            pass
+        FONT_NAME = sys_fam or ".AppleSystemUIFont"
         FONT_SEMI = None
-        FONT_DISPLAY_SANS = pick(".AppleSystemUIFont", "SF Pro Display",
-                                 "Helvetica Neue", fallback=FONT_NAME)
+        FONT_DISPLAY_SANS = None  # uses FONT_NAME with -weight bold
         FONT_DISPLAY_SERIF = pick("Georgia", "New York", "Baskerville",
                                   fallback=None)
     else:
@@ -6053,6 +6056,7 @@ class App:
         style.configure("TNotebook", background=BG, borderwidth=0)
         style.configure("Horizontal.TScale", troughcolor=CARD,
                         background=ACCENT, borderwidth=0, sliderrelief="flat")
+        self._configure_entry_styles(style)
 
         # Use native Windows 11 window chrome styled via DWM to match the
         # active theme (exact sidebar colour, text colour, dark/light mode).
@@ -6160,16 +6164,18 @@ class App:
             px(pill_w), px(pill_h), INPUT, ACCENT, line=1.4)
         self._search_bg_item = cv.create_image(
             0, 0, image=self._search_img, anchor="nw")
-        self.search_entry = tk.Entry(cv, bg=INPUT, fg=FG, insertbackground=FG,
-                                     relief="flat", bd=0, highlightthickness=0,
-                                     font="zf11")
+        self.search_entry = self._make_entry(cv, font="zf11")
         cv.create_window(px(18), px(pill_h) / 2, window=self.search_entry,
-                         anchor="w", width=px(pill_w) - px(64))
+                         anchor="w", width=px(pill_w) - px(64),
+                         height=px(pill_h) - px(10))
         self._mag = magnifier_photo(FG2)
         mag_item = cv.create_image(
             px(pill_w) - px(24), px(pill_h) / 2, image=self._mag,
             anchor="center")
         cv.tag_bind(mag_item, "<Button-1>", lambda e: self._on_search_submit())
+        cv.bind("<Button-1>", lambda e: (
+            self.search_entry.focus_set() if e.x < px(pill_w) - px(44) else None
+        ))
         self._search_ph = "Search books, authors, ISBN…"
         self._search_has_ph = False
         self._set_search_placeholder()
@@ -6188,18 +6194,37 @@ class App:
             root.bind_all("<Command-f>", self._focus_search)
             root.bind_all("<Command-F>", self._focus_search)
 
+        def _widget_in_pop(w, pop):
+            if w is None or pop is None:
+                return False
+            if w == pop:
+                return True
+            try:
+                if isinstance(pop, tk.Toplevel) and w.winfo_toplevel() == pop:
+                    return True
+            except Exception:
+                pass
+            cur = w
+            while cur is not None:
+                if cur == pop:
+                    return True
+                cur = getattr(cur, "master", None)
+            return False
+
         def _dismiss_menu_on_outside_click(e):
             p1 = getattr(self, "_card_pop", None)
             if p1 is None:
                 return
+            if time.monotonic() - getattr(self, "_card_pop_t", 0.0) < 0.08:
+                return
             p2 = getattr(self, "_card_subpop", None)
-            try:
-                top = e.widget.winfo_toplevel() if e.widget is not None else None
-            except Exception:
-                top = None
-            if top not in (p1, p2):
+            if not (_widget_in_pop(e.widget, p1)
+                    or _widget_in_pop(e.widget, p2)):
                 self._close_card_menu()
         root.bind_all("<Button-1>", _dismiss_menu_on_outside_click, add="+")
+        root.bind_all("<Escape>", lambda _e: (
+            self._close_card_menu() if getattr(self, "_card_pop", None) else None
+        ), add="+")
         tk.Frame(main, bg=BORDER, height=1).pack(side="top", fill="x")
 
         body = tk.Frame(main, bg=BG)
@@ -6243,6 +6268,48 @@ class App:
                              activebackground=ACCENT,
                              activeforeground=ACCENT_FG, relief="flat", bd=0)
 
+    def _configure_entry_styles(self, style):
+        """Borderless clam-based Entry styles so macOS Aqua never draws a
+        grey focus rectangle or breaks Canvas-embedded Entry focus."""
+        layout = [
+            ("Entry.field", {
+                "sticky": "nswe", "border": "0", "children": [
+                    ("Entry.padding", {
+                        "sticky": "nswe", "children": [
+                            ("Entry.textarea", {"sticky": "nswe"})
+                        ]
+                    })
+                ]
+            })
+        ]
+        for sname, fg_col in (("Flat.TEntry", FG), ("FlatPh.TEntry", FG3)):
+            style.layout(sname, layout)
+            style.configure(
+                sname,
+                fieldbackground=INPUT, background=INPUT,
+                bordercolor=INPUT, lightcolor=INPUT, darkcolor=INPUT,
+                focuscolor=INPUT, foreground=fg_col, insertcolor=FG,
+                selectbackground=ACCENT, selectforeground=ACCENT_FG,
+                borderwidth=0, relief="flat", padding=0)
+            style.map(
+                sname,
+                fieldbackground=[("focus", INPUT), ("!focus", INPUT)],
+                bordercolor=[("focus", INPUT), ("!focus", INPUT)],
+                lightcolor=[("focus", INPUT), ("!focus", INPUT)],
+                darkcolor=[("focus", INPUT), ("!focus", INPUT)])
+
+    def _make_entry(self, parent, font="zf10", placeholder=False, **kw):
+        sname = "FlatPh.TEntry" if placeholder else "Flat.TEntry"
+        ent = ttk.Entry(parent, style=sname, font=font, **kw)
+        ent.bind("<Button-1>", lambda _e, w=ent: w.focus_set(), add="+")
+        return ent
+
+    def _set_entry_ph_style(self, ent, is_ph):
+        try:
+            ent.configure(style="FlatPh.TEntry" if is_ph else "Flat.TEntry")
+        except tk.TclError:
+            pass
+
     def _focus_search(self, _e=None):
         self.search_entry.focus_set()
         self._clear_search_placeholder()
@@ -6255,7 +6322,7 @@ class App:
                 self._search_bg_item, image=self._search_img)
         if not self.search_entry.get():
             self._search_has_ph = True
-            self.search_entry.configure(fg=FG3)
+            self._set_entry_ph_style(self.search_entry, True)
             self.search_entry.insert(0, self._search_ph)
 
     def _clear_search_placeholder(self, _e=None):
@@ -6265,7 +6332,7 @@ class App:
         if self._search_has_ph:
             self._search_has_ph = False
             self.search_entry.delete(0, "end")
-            self.search_entry.configure(fg=FG)
+            self._set_entry_ph_style(self.search_entry, False)
 
     def _on_search_escape(self, _e=None):
         self.search_entry.delete(0, "end")
@@ -6326,7 +6393,7 @@ class App:
         self._search_has_ph = False
         self.search_entry.delete(0, "end")
         if val:
-            self.search_entry.configure(fg=FG)
+            self._set_entry_ph_style(self.search_entry, False)
             self.search_entry.insert(0, val)
         else:
             self._set_search_placeholder()
@@ -6504,6 +6571,8 @@ class App:
             _clear_active_hover()
 
     def _on_wheel(self, event):
+        if getattr(self, "_card_pop", None) is not None:
+            self._close_card_menu()
         if event.widget is not None:
             try:
                 if event.widget.winfo_toplevel() != self.root:
@@ -6713,10 +6782,8 @@ class App:
                            highlightthickness=1)
             row.pack(fill="x")
             var = tk.StringVar(value=init_val)
-            ent = tk.Entry(row, textvariable=var, bg=INPUT, fg=FG,
-                           insertbackground=FG, relief="flat", bd=0,
-                           highlightthickness=0,
-                           font="zf10", show="•" if secret else "")
+            ent = self._make_entry(row, textvariable=var, font="zf10",
+                                   show="•" if secret else "")
             ent.pack(side="left", fill="x", expand=True,
                      padx=px(10), pady=px(6))
             if secret:
@@ -6820,26 +6887,24 @@ class App:
         f_rn = tk.Frame(add_row, bg=INPUT, highlightbackground=INPUT_BORDER,
                         highlightthickness=1)
         f_rn.pack(side="left", padx=(0, px(6)))
-        e_rn = tk.Entry(f_rn, textvariable=v_rname, width=13, bg=INPUT, fg=FG,
-                        insertbackground=FG, relief="flat", bd=0,
-                        highlightthickness=0, font="zf9")
+        e_rn = self._make_entry(f_rn, textvariable=v_rname, width=13,
+                                font="zf9", placeholder=True)
         e_rn.pack(padx=px(8), pady=px(5))
         e_rn.insert(0, "Nickname")
-        e_rn.configure(fg=FG3)
         rn_ph = [True]
 
         def _rn_in(_e):
             if rn_ph[0]:
                 rn_ph[0] = False
                 e_rn.delete(0, "end")
-                e_rn.configure(fg=FG)
+                self._set_entry_ph_style(e_rn, False)
 
         def _rn_out(_e):
             if not e_rn.get().strip():
                 rn_ph[0] = True
                 e_rn.delete(0, "end")
                 e_rn.insert(0, "Nickname")
-                e_rn.configure(fg=FG3)
+                self._set_entry_ph_style(e_rn, True)
 
         e_rn.bind("<FocusIn>", _rn_in)
         e_rn.bind("<FocusOut>", _rn_out)
@@ -6847,26 +6912,24 @@ class App:
         f_re = tk.Frame(add_row, bg=INPUT, highlightbackground=INPUT_BORDER,
                         highlightthickness=1)
         f_re.pack(side="left", fill="x", expand=True, padx=(0, px(8)))
-        e_re = tk.Entry(f_re, textvariable=v_remail, bg=INPUT, fg=FG,
-                        insertbackground=FG, relief="flat", bd=0,
-                        highlightthickness=0, font="zf9")
+        e_re = self._make_entry(f_re, textvariable=v_remail, font="zf9",
+                                placeholder=True)
         e_re.pack(fill="x", expand=True, padx=px(8), pady=px(5))
         e_re.insert(0, "name@kindle.com")
-        e_re.configure(fg=FG3)
         re_ph = [True]
 
         def _re_in(_e):
             if re_ph[0]:
                 re_ph[0] = False
                 e_re.delete(0, "end")
-                e_re.configure(fg=FG)
+                self._set_entry_ph_style(e_re, False)
 
         def _re_out(_e):
             if not e_re.get().strip():
                 re_ph[0] = True
                 e_re.delete(0, "end")
                 e_re.insert(0, "name@kindle.com")
-                e_re.configure(fg=FG3)
+                self._set_entry_ph_style(e_re, True)
 
         e_re.bind("<FocusIn>", _re_in)
         e_re.bind("<FocusOut>", _re_out)
@@ -7317,10 +7380,8 @@ class App:
                            highlightthickness=1)
             row.pack(fill="x", pady=(0, px(6)))
             var = tk.StringVar(value=init_val)
-            ent = tk.Entry(row, textvariable=var, bg=INPUT, fg=FG,
-                           insertbackground=FG, relief="flat", bd=0,
-                           highlightthickness=0,
-                           font="zf10", show="•" if secret else "")
+            ent = self._make_entry(row, textvariable=var, font="zf10",
+                                   show="•" if secret else "")
             ent.pack(side="left", fill="x", expand=True,
                      padx=px(10), pady=px(7))
             if secret:
@@ -7672,14 +7733,13 @@ class App:
         self._ai_prompt_ph = "Describe a mood, author, or book you loved…"
         self._ai_prompt_has_ph = False
         self._ai_prompt_var = tk.StringVar(value=self._glm_prompt_text)
-        self._ai_prompt_ent = tk.Entry(
-            ap_cv, textvariable=self._ai_prompt_var, bg=INPUT, fg=FG,
-            insertbackground=FG, relief="flat", bd=0,
-            highlightthickness=0, font="zf11")
+        self._ai_prompt_ent = self._make_entry(
+            ap_cv, textvariable=self._ai_prompt_var, font="zf11")
         self._ai_ask_pill = Pill(
             ap_cv, "Ask AI", self._glm_ask, kind="primary", height=32, bg=INPUT)
         ap_ent_win = ap_cv.create_window(
-            px(20), ap_h / 2, window=self._ai_prompt_ent, anchor="w")
+            px(20), ap_h / 2, window=self._ai_prompt_ent, anchor="w",
+            height=ap_h - px(12))
         ap_btn_win = ap_cv.create_window(
             px(100), ap_h / 2, window=self._ai_ask_pill.cv, anchor="e")
 
@@ -7705,14 +7765,14 @@ class App:
             if self._ai_prompt_has_ph:
                 self._ai_prompt_has_ph = False
                 self._ai_prompt_var.set("")
-                self._ai_prompt_ent.configure(fg=FG)
+                self._set_entry_ph_style(self._ai_prompt_ent, False)
             _redraw_ai_prompt()
 
         def _ai_ph_out(_e=None):
             self._ai_prompt_focused = False
             if not self._ai_prompt_var.get().strip():
                 self._ai_prompt_has_ph = True
-                self._ai_prompt_ent.configure(fg=FG3)
+                self._set_entry_ph_style(self._ai_prompt_ent, True)
                 self._ai_prompt_var.set(self._ai_prompt_ph)
             _redraw_ai_prompt()
 
@@ -9077,10 +9137,8 @@ class App:
             row = tk.Frame(wrap, bg=INPUT, highlightbackground=INPUT_BORDER,
                            highlightthickness=1)
             row.pack(fill="x")
-            ent = tk.Entry(row, textvariable=var, bg=INPUT, fg=FG,
-                           insertbackground=FG, relief="flat", bd=0,
-                           highlightthickness=0,
-                           font="zf10", show="•" if secret else "")
+            ent = self._make_entry(row, textvariable=var, font="zf10",
+                                   show="•" if secret else "")
             ent.pack(side="left", fill="x", expand=True,
                      padx=px(10), pady=px(6))
             if secret:
@@ -9237,7 +9295,7 @@ class App:
             self._ai_prompt_var.set(prompt)
             self._ai_prompt_has_ph = False
             if hasattr(self, "_ai_prompt_ent"):
-                self._ai_prompt_ent.configure(fg=FG)
+                self._set_entry_ph_style(self._ai_prompt_ent, False)
         self._glm_ask()
 
     def _render_glm_chips(self):
@@ -10386,10 +10444,11 @@ class App:
             self._card_pop = None
         _clear_active_hover()
 
-    def _popup_surface_photo(self, w, h, radius, shadow_pad=0, chroma=None):
+    def _popup_surface_photo(self, w, h, radius, shadow_pad=0, chroma=None,
+                             bg_fill=None):
         """Anti-aliased curved popover surface that renders identically on
-        Windows (chroma-key transparency, zero fringe) and macOS (native
-        per-pixel alpha via systemTransparent)."""
+        Windows (chroma-key transparency, zero fringe) and macOS (composited
+        in-window rounded card surface, zero Toplevel transparency issues)."""
         s = 4
         img = Image.new("RGBA", (w * s, h * s), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
@@ -10401,10 +10460,15 @@ class App:
             [p + ins, p + ins, (w - shadow_pad) * s - 1 - ins,
              (h - shadow_pad) * s - 1 - ins],
             radius=max(0, radius * s - ins),
-            fill=fc, outline=oc, width=max(1, int(round(1.1 * s))))
+            fill=fc, outline=oc, width=max(1, int(round(1.2 * s))))
         out = img.resize((w, h), Image.LANCZOS)
 
-        if shadow_pad > 0 and chroma is None:
+        if bg_fill is not None:
+            # In-window overlay (macOS): composite anti-aliased rounded CARD
+            # cleanly onto bg_fill so corners are visibly rounded & crisp.
+            base = Image.new("RGBA", (w, h), ImageColor.getrgb(bg_fill) + (255,))
+            out = Image.alpha_composite(base, out)
+        elif shadow_pad > 0 and chroma is None:
             # Soft shadow behind box when transparent window is active
             sh = Image.new("RGBA", (w, h), (0, 0, 0, 0))
             sd = ImageDraw.Draw(sh)
@@ -10415,15 +10479,6 @@ class App:
                 radius=radius, fill=(sr, sg, sb, min(110, SHADOW_ALPHA * 2)))
             sh = sh.filter(ImageFilter.GaussianBlur(radius=px(4)))
             out = Image.alpha_composite(sh, out)
-        elif chroma is None:
-            # Solid opaque surface for macOS floating popover (no alpha holes)
-            solid = Image.new("RGBA", (w, h), fc)
-            sd = ImageDraw.Draw(solid)
-            sd.rounded_rectangle(
-                [0, 0, w - 1, h - 1],
-                radius=max(0, min(radius, px(10))),
-                fill=fc, outline=oc, width=1)
-            out = solid
         elif chroma is not None:
             # Windows -transparentcolor: composite semi-transparent edge pixels
             # onto CARD_BORDER so there is zero chroma fringe, and map only
@@ -10454,6 +10509,7 @@ class App:
             self._close_sub_menu()
         else:
             self._close_card_menu()
+            self._card_pop_t = time.monotonic()
         title = trunc(title or "", 30)
         f_title = tkfont.nametofont("zf9b")
         f_item = tkfont.nametofont("zf10")
@@ -10472,56 +10528,51 @@ class App:
         for lbl, _, _ in items:
             box_h += sep_h if lbl is None else row_h
 
-        pop = tk.Toplevel(self.root)
-        mac_styled = False
-        if sys.platform == "darwin":
-            try:
-                pop.tk.call("::tk::unsupported::MacWindowStyle", "style",
-                            pop._w, "help", "noActivates")
-                mac_styled = True
-            except tk.TclError:
-                mac_styled = False
-        if not mac_styled:
-            pop.overrideredirect(True)
-        try:
-            pop.attributes("-topmost", True)
-        except tk.TclError:
-            pass
-        if is_sub:
-            self._card_subpop = pop
-        else:
-            self._card_pop = pop
-
+        # On macOS, render as a child Canvas placed directly on self.root.
+        # This avoids all macOS Tk Aqua Toplevel/overrideredirect/transparent
+        # bugs (see-through menus, dropped <Motion> hover, and broken focus).
+        use_overlay = (sys.platform == "darwin")
         chroma = None
         sh_pad = 0
-        canvas_bg = CARD
-        if sys.platform == "darwin":
-            # Avoid wm_attributes("-transparent", True) + systemTransparent:
-            # on modern macOS Tk Aqua it renders the entire context menu
-            # see-through. Use a crisp solid CARD surface instead.
-            canvas_bg = CARD
-            sh_pad = 0
+        pop = None
+        if use_overlay:
+            pw, ph = box_w, box_h
+            cv = tk.Canvas(self.root, width=pw, height=ph, bg=BG,
+                           highlightthickness=0, bd=0)
+            if is_sub:
+                self._card_subpop = cv
+            else:
+                self._card_pop = cv
+            bg_img = self._popup_surface_photo(
+                pw, ph, radius=px(12), shadow_pad=0, bg_fill=BG)
+        else:
+            pop = tk.Toplevel(self.root)
+            pop.overrideredirect(True)
             try:
-                pop.attributes("-alpha", 1.0)
+                pop.attributes("-topmost", True)
             except tk.TclError:
                 pass
-        elif sys.platform == "win32":
-            try:
-                chroma = "#010203"
-                pop.wm_attributes("-transparentcolor", chroma)
-                canvas_bg = chroma
-            except tk.TclError:
-                chroma = None
+            if is_sub:
+                self._card_subpop = pop
+            else:
+                self._card_pop = pop
+            canvas_bg = CARD
+            if sys.platform == "win32":
+                try:
+                    chroma = "#010203"
+                    pop.wm_attributes("-transparentcolor", chroma)
+                    canvas_bg = chroma
+                except tk.TclError:
+                    chroma = None
+            pop.configure(bg=canvas_bg)
+            pw = box_w + 2 * sh_pad
+            ph = box_h + 2 * sh_pad
+            cv = tk.Canvas(pop, width=pw, height=ph, bg=canvas_bg,
+                           highlightthickness=0, bd=0)
+            cv.pack(fill="both", expand=True)
+            bg_img = self._popup_surface_photo(
+                pw, ph, radius=px(12), shadow_pad=sh_pad, chroma=chroma)
 
-        pop.configure(bg=canvas_bg)
-        pw = box_w + 2 * sh_pad
-        ph = box_h + 2 * sh_pad
-        cv = tk.Canvas(pop, width=pw, height=ph, bg=canvas_bg,
-                       highlightthickness=0, bd=0)
-        cv.pack(fill="both", expand=True)
-
-        bg_img = self._popup_surface_photo(
-            pw, ph, radius=px(12), shadow_pad=sh_pad, chroma=chroma)
         cv._bg_img = bg_img
         cv.create_image(0, 0, image=bg_img, anchor="nw")
 
@@ -10564,18 +10615,35 @@ class App:
             })
             y_cur += row_h
 
-        px_x = (self.root.winfo_pointerx() + 4 if x is None else x) - sh_pad
-        px_y = (self.root.winfo_pointery() + 4 if y is None else y) - sh_pad
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
-        if is_sub and parent_x is not None and px_x + pw > sw - 12:
-            # Flip submenu to the left side of the parent menu if near edge
-            px_x = parent_x - box_w - px(4) - sh_pad
-        if px_x + pw > sw - 12:
-            px_x = sw - pw - 12
-        if px_y + ph > sh - 12:
-            px_y = sh - ph - 12
-        pop.geometry(f"{pw}x{ph}+{px_x}+{px_y}")
+        sx = (self.root.winfo_pointerx() + 4 if x is None else x) - sh_pad
+        sy = (self.root.winfo_pointery() + 4 if y is None else y) - sh_pad
+        if use_overlay:
+            root_rx = self.root.winfo_rootx()
+            root_ry = self.root.winfo_rooty()
+            rw = max(self.root.winfo_width(), pw + 16)
+            rh = max(self.root.winfo_height(), ph + 16)
+            rx = sx - root_rx
+            ry = sy - root_ry
+            if is_sub and parent_x is not None and rx + pw > rw - 8:
+                rx = (parent_x - root_rx) - box_w - px(4)
+            rx = max(8, min(rx, rw - pw - 8))
+            ry = max(8, min(ry, rh - ph - 8))
+            px_x = root_rx + rx
+            px_y = root_ry + ry
+            cv.place(x=rx, y=ry, width=pw, height=ph)
+            tk.Misc.lift(cv)
+        else:
+            sw = self.root.winfo_screenwidth()
+            sh = self.root.winfo_screenheight()
+            px_x, px_y = sx, sy
+            if is_sub and parent_x is not None and px_x + pw > sw - 12:
+                # Flip submenu to the left side of the parent menu if near edge
+                px_x = parent_x - box_w - px(4) - sh_pad
+            if px_x + pw > sw - 12:
+                px_x = sw - pw - 12
+            if px_y + ph > sh - 12:
+                px_y = sh - ph - 12
+            pop.geometry(f"{pw}x{ph}+{px_x}+{px_y}")
 
         active_row = [None]
         open_sub_idx = [None]
@@ -10640,38 +10708,39 @@ class App:
                 cmd = rows[idx]["cmd"]
                 if isinstance(cmd, list):
                     _open_row_sub(idx)
-                    return
+                    return "break"
                 self._close_card_menu()
                 cmd()
+                return "break"
+            return "break"
 
         cv.bind("<Enter>", lambda e: _set_active(_hit(e.x, e.y)))
         cv.bind("<Motion>", lambda e: _set_active(_hit(e.x, e.y)))
         cv.bind("<Leave>", _on_leave)
         cv.bind("<Button-1>", _on_click)
-        pop.bind("<Motion>", lambda e: _set_active(_hit(
-            e.x_root - cv.winfo_rootx(), e.y_root - cv.winfo_rooty())))
-        pop.update_idletasks()
-        pop.lift()
+        if not use_overlay:
+            pop.update_idletasks()
+            pop.lift()
 
-        def _check_focus(_e=None):
-            def _do():
-                p1 = getattr(self, "_card_pop", None)
-                p2 = getattr(self, "_card_subpop", None)
-                try:
-                    fw = self.root.focus_displayof()
-                except Exception:
-                    fw = None
-                top = fw.winfo_toplevel() if fw is not None else None
-                if top not in (p1, p2):
-                    self._close_card_menu()
-            self.root.after(25, _do)
+            def _check_focus(_e=None):
+                def _do():
+                    p1 = getattr(self, "_card_pop", None)
+                    p2 = getattr(self, "_card_subpop", None)
+                    try:
+                        fw = self.root.focus_displayof()
+                    except Exception:
+                        fw = None
+                    top = fw.winfo_toplevel() if fw is not None else None
+                    if top not in (p1, p2):
+                        self._close_card_menu()
+                self.root.after(25, _do)
 
-        try:
-            pop.focus_force()
-        except tk.TclError:
-            pass
-        pop.bind("<FocusOut>", _check_focus)
-        pop.bind("<Escape>", lambda _e: self._close_card_menu())
+            try:
+                pop.focus_force()
+            except tk.TclError:
+                pass
+            pop.bind("<FocusOut>", _check_focus)
+            pop.bind("<Escape>", lambda _e: self._close_card_menu())
 
     def _open_card_menu(self, b, kind):
         """Right-click curved popover menu for Home, Library, & Device books."""
@@ -10953,10 +11022,7 @@ class App:
                            highlightthickness=1)
             box.pack(fill="x", pady=(0, px(12)))
             var = tk.StringVar(value=initial or "")
-            ent = tk.Entry(box, textvariable=var, bg=INPUT, fg=FG,
-                           insertbackground=FG, relief="flat", bd=0,
-                           highlightthickness=0,
-                           font="zf11", width=44)
+            ent = self._make_entry(box, textvariable=var, font="zf11", width=44)
             ent.pack(fill="x", padx=px(10), pady=px(7))
             return var, ent
 
@@ -11065,9 +11131,7 @@ class App:
         scv.pack(side="left", fill="x", expand=True, padx=(0, px(8)))
         init_q = f"{entry.get('title', '')} {entry.get('author', '')}".strip()
         q_var = tk.StringVar(value=init_q)
-        q_ent = tk.Entry(scv, textvariable=q_var, bg=INPUT, fg=FG,
-                         insertbackground=FG, relief="flat", bd=0,
-                         highlightthickness=0, font="zf10")
+        q_ent = self._make_entry(scv, textvariable=q_var, font="zf10")
         scv_state = {"bg_item": None, "ent_win": None, "img": None}
 
         def _redraw_search(e):
@@ -11078,13 +11142,14 @@ class App:
                 scv_state["bg_item"] = scv.create_image(0, 0, anchor="nw", image=ph_bg)
                 scv_state["ent_win"] = scv.create_window(
                     px(14), sh // 2, anchor="w", window=q_ent,
-                    width=max(px(80), w - px(28)))
+                    width=max(px(80), w - px(28)), height=sh - px(8))
             else:
                 scv.itemconfigure(scv_state["bg_item"], image=ph_bg)
                 scv.itemconfigure(scv_state["ent_win"],
                                   width=max(px(80), w - px(28)))
 
         scv.bind("<Configure>", _redraw_search)
+        scv.bind("<Button-1>", lambda _e: q_ent.focus_set())
 
         status_lbl = tk.Label(pad, text="Searching Open Library…", bg=BG,
                               fg=FG2, font="zf9", anchor="w")
@@ -11843,6 +11908,11 @@ def main():
         root.iconphoto(True, make_icon_photo())
     except Exception:
         pass
+    if sys.platform == "darwin":
+        try:
+            root.lift()
+        except Exception:
+            pass
     root.mainloop()
 
 
