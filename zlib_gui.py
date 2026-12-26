@@ -1019,39 +1019,52 @@ def fetch_goodreads_rating(title, author=""):
 
 def fetch_openlibrary_meta(info, title, author="", need_cover=False):
     """Populate missing description, year, publisher, isbn, pages (and
-    optionally cover) from the free Open Library API."""
+    optionally cover) from the free Open Library API. Tries cleaned title
+    first and keeps checking queries/candidates until a description is found."""
     raw_title = (title or "").strip()
     if not raw_title:
         return info
     short_title = re.sub(r"\s*[\(\[].*?[\)\]]", "", raw_title)
-    short_title = re.split(r"\s*[:—–]\s*", short_title, maxsplit=1)[0].strip()
+    short_title = re.split(r"\s*[:—–]\s*", short_title, maxsplit=1)[0].strip() or raw_title
     primary_author = re.split(r"[;,]", (author or "").strip())[0].strip()
+    t_low = short_title.lower()
+    a_low = primary_author.lower()
 
     def ol_lookup(params):
         qurl = "https://openlibrary.org/search.json?" + \
             urllib.parse.urlencode(params)
-        req = urllib.request.Request(qurl, headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            obj = json.loads(resp.read().decode("utf-8", "replace"))
+        raw_obj = _https_get_keepalive(qurl, timeout=12)
+        obj = json.loads(raw_obj.decode("utf-8", "replace"))
         return obj.get("docs") or []
 
+    # Try cleaned short_title first so series tags like "(Harry Potter #1)"
+    # don't match an obscure stub edition and short-circuit the loop.
     queries = []
     if primary_author:
-        queries.append({"title": raw_title, "author": primary_author, "limit": 3})
-    if short_title and short_title != raw_title:
-        qp = {"title": short_title, "limit": 3}
-        if primary_author:
-            qp["author"] = primary_author
-        queries.append(qp)
-    queries.append({"q": f"{short_title or raw_title} {primary_author}".strip(), "limit": 3})
+        queries.append({"title": short_title, "author": primary_author, "limit": 5})
+    queries.append({"q": f"{short_title} {primary_author}".strip(), "limit": 5})
+    if short_title != raw_title and primary_author:
+        queries.append({"title": raw_title, "author": primary_author, "limit": 5})
 
-    try:
-        docs = []
-        for qp in queries:
+    seen_wkeys = set()
+    for qp in queries:
+        try:
             docs = ol_lookup(qp)
-            if docs:
-                break
-        for d in docs[:3]:
+        except Exception:
+            continue
+        if not docs:
+            continue
+        # Rank docs so exact title+author matches are checked first
+        def _doc_score(d):
+            dt = str(d.get("title") or "").lower()
+            da = " ".join(str(x) for x in (d.get("author_name") or [])).lower()
+            return (
+                (5 if dt == t_low else (3 if t_low in dt else 0))
+                + (4 if a_low and a_low in da else 0)
+                + (1 if d.get("cover_i") else 0)
+            )
+        docs = sorted(docs, key=_doc_score, reverse=True)
+        for d in docs[:5]:
             if not info.get("author") and d.get("author_name"):
                 info["author"] = ", ".join(str(a) for a in d["author_name"][:2])
             if not info.get("year") and d.get("first_publish_year"):
@@ -1065,18 +1078,75 @@ def fetch_openlibrary_meta(info, title, author="", need_cover=False):
             if need_cover and not info.get("cover") and d.get("cover_i"):
                 info["cover"] = f"https://covers.openlibrary.org/b/id/{d['cover_i']}-M.jpg"
             wkey = d.get("key")
-            if not info.get("description") and wkey:
-                wurl = f"https://openlibrary.org{wkey}.json"
-                req2 = urllib.request.Request(wurl, headers={"User-Agent": UA})
-                with urllib.request.urlopen(req2, timeout=12) as resp2:
-                    wobj = json.loads(resp2.read().decode("utf-8", "replace"))
-                desc = wobj.get("description")
-                if isinstance(desc, dict):
-                    desc = desc.get("value", "")
-                if isinstance(desc, str) and desc.strip():
-                    info["description"] = clean_description(desc)
+            if not info.get("description") and wkey and wkey not in seen_wkeys:
+                seen_wkeys.add(wkey)
+                try:
+                    wurl = f"https://openlibrary.org{wkey}.json"
+                    raw_w = _https_get_keepalive(wurl, timeout=10)
+                    wobj = json.loads(raw_w.decode("utf-8", "replace"))
+                    desc = wobj.get("description")
+                    if isinstance(desc, dict):
+                        desc = desc.get("value", "")
+                    if isinstance(desc, str) and desc.strip():
+                        info["description"] = clean_description(desc)
+                except Exception:
+                    continue
             if info.get("description"):
-                break
+                return info
+    return info
+
+
+def fetch_google_books_meta(info, title, author=""):
+    """Fallback to the free keyless Google Books API when Open Library lacks
+    a book description."""
+    raw_title = (title or "").strip()
+    if not raw_title or info.get("description"):
+        return info
+    short_title = re.sub(r"\s*[\(\[].*?[\)\]]", "", raw_title)
+    short_title = re.split(r"\s*[:—–]\s*", short_title, maxsplit=1)[0].strip() or raw_title
+    primary_author = re.split(r"[;,]", (author or "").strip())[0].strip()
+    t_low = short_title.lower()
+    a_low = primary_author.lower()
+    q = f"intitle:{short_title}"
+    if primary_author:
+        q += f" inauthor:{primary_author}"
+    try:
+        url = ("https://www.googleapis.com/books/v1/volumes?"
+               + urllib.parse.urlencode({"q": q, "maxResults": 5, "langRestrict": "en"}))
+        raw = _https_get_keepalive(url, timeout=10)
+        obj = json.loads(raw.decode("utf-8", "replace"))
+        items = obj.get("items") or []
+        best = []
+        for it in items:
+            vi = (it or {}).get("volumeInfo") or {}
+            desc = (vi.get("description") or "").strip()
+            if not desc:
+                continue
+            vt = str(vi.get("title") or "").lower()
+            va = " ".join(str(x) for x in (vi.get("authors") or [])).lower()
+            sc = (
+                (5 if vt == t_low else (3 if t_low in vt else 0))
+                + (4 if a_low and a_low in va else 0)
+                + (1 if len(desc) >= 80 else 0)
+            )
+            best.append((sc, vi))
+        if best:
+            best.sort(key=lambda x: x[0], reverse=True)
+            vi = best[0][1]
+            info["description"] = clean_description(vi["description"])
+            if not info.get("publisher") and vi.get("publisher"):
+                info["publisher"] = str(vi["publisher"])
+            if not info.get("pages") and vi.get("pageCount"):
+                info["pages"] = str(vi["pageCount"])
+            if not info.get("year") and vi.get("publishedDate"):
+                m = re.match(r"(\d{4})", str(vi["publishedDate"]))
+                if m:
+                    info["year"] = m.group(1)
+            if not info.get("isbn"):
+                for ident in (vi.get("industryIdentifiers") or []):
+                    if ident.get("identifier"):
+                        info["isbn"] = str(ident["identifier"])
+                        break
     except Exception:
         pass
     return info
@@ -9654,6 +9724,21 @@ class App:
                     fetch_goodreads_rating, info["title"], info["author"])
                 f_ol.result()
                 gr_avg, gr_cnt = f_gr.result()
+            if not info.get("description"):
+                fetch_google_books_meta(info, info["title"], info["author"])
+            if not info.get("description") and info.get("href"):
+                try:
+                    href = info["href"]
+                    zurl = (href if href.startswith("http")
+                            else f"https://{self.session.domain}{href}")
+                    zinfo = parse_book_page(self.get_page(zurl), book)
+                    for k in ("description", "publisher", "isbn", "pages", "year"):
+                        if not info.get(k) and zinfo.get(k):
+                            info[k] = zinfo[k]
+                    if not info.get("related") and zinfo.get("related"):
+                        info["related"] = zinfo["related"]
+                except Exception:
+                    pass
             if gr_avg:
                 info["gr_rating"] = gr_avg
                 info["gr_count"] = gr_cnt
@@ -10692,67 +10777,24 @@ class App:
                     except OSError:
                         pass
 
-            def ol_lookup(params):
-                qurl = "https://openlibrary.org/search.json?" + \
-                    urllib.parse.urlencode(params)
-                req = urllib.request.Request(qurl, headers={"User-Agent": UA})
-                with urllib.request.urlopen(req, timeout=12) as resp:
-                    obj = json.loads(resp.read().decode("utf-8", "replace"))
-                return obj.get("docs") or []
-
-            # Online fallback via Open Library for missing description/metadata.
-            # Uses embedded book title first, then cleaned short title (no
-            # subtitle/parens) + free-text query if the first search misses.
-            if (not info.get("description") or not info.get("year")
-                    or not info.get("pages") or local_cover_data is None):
-                raw_title = info["title"].strip()
-                short_title = re.sub(r"\s*[\(\[].*?[\)\]]", "", raw_title)
-                short_title = re.split(r"\s*[:—–]\s*", short_title, maxsplit=1)[0].strip()
-                primary_author = re.split(r"[;,]", info["author"])[0].strip()
-                queries = []
-                if primary_author:
-                    queries.append({"title": raw_title, "author": primary_author, "limit": 3})
-                if short_title and short_title != raw_title:
-                    qp = {"title": short_title, "limit": 3}
-                    if primary_author:
-                        qp["author"] = primary_author
-                    queries.append(qp)
-                queries.append({"q": f"{short_title or raw_title} {primary_author}".strip(), "limit": 3})
-                try:
-                    docs = []
-                    for qp in queries:
-                        docs = ol_lookup(qp)
-                        if docs:
-                            break
-                    for d in docs[:3]:
-                        if not info.get("year") and d.get("first_publish_year"):
-                            info["year"] = str(d["first_publish_year"])
-                        if not info.get("publisher") and d.get("publisher"):
-                            info["publisher"] = str(d["publisher"][0])
-                        if not info.get("isbn") and d.get("isbn"):
-                            info["isbn"] = str(d["isbn"][0])
-                        if not info.get("pages") and d.get("number_of_pages_median"):
-                            info["pages"] = str(d["number_of_pages_median"])
-                        # Only fetch online cover if we don't already have one
-                        if local_cover_data is None and not info.get("cover") and d.get("cover_i"):
-                            info["cover"] = f"https://covers.openlibrary.org/b/id/{d['cover_i']}-M.jpg"
-                        wkey = d.get("key")
-                        if not info.get("description") and wkey:
-                            wurl = f"https://openlibrary.org{wkey}.json"
-                            req2 = urllib.request.Request(wurl, headers={"User-Agent": UA})
-                            with urllib.request.urlopen(req2, timeout=12) as resp2:
-                                wobj = json.loads(resp2.read().decode("utf-8", "replace"))
-                            desc = wobj.get("description")
-                            if isinstance(desc, dict):
-                                desc = desc.get("value", "")
-                            if isinstance(desc, str) and desc.strip():
-                                info["description"] = clean_description(desc)
-                        if info.get("description"):
-                            break
-                except Exception:
-                    pass
-            gr_avg, gr_cnt = fetch_goodreads_rating(
-                info["title"], info["author"])
+            # Online fallback via Open Library (and Google Books for missing
+            # descriptions) — reuses the upgraded shared helpers and runs
+            # Goodreads rating lookup in parallel for speed.
+            need_cov = local_cover_data is None
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                f_ol = None
+                if (not info.get("description") or not info.get("year")
+                        or not info.get("pages") or need_cov):
+                    f_ol = ex.submit(
+                        fetch_openlibrary_meta, info, info["title"],
+                        info["author"], need_cov)
+                f_gr = ex.submit(
+                    fetch_goodreads_rating, info["title"], info["author"])
+                if f_ol is not None:
+                    f_ol.result()
+                gr_avg, gr_cnt = f_gr.result()
+            if not info.get("description"):
+                fetch_google_books_meta(info, info["title"], info["author"])
             if gr_avg:
                 info["gr_rating"] = gr_avg
                 info["gr_count"] = gr_cnt
