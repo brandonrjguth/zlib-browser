@@ -1179,7 +1179,7 @@ def is_english(b):
     return not _is_cjk(b.get("title")) and not _is_cjk(b.get("author"))
 
 
-def parse_search_cards(page):
+def parse_search_cards(page, ext_filter=None, english_only=True):
     books = []
     for raw, inner in CARD_RE.findall(page):
         attrs = dict(ATTR_RE.findall(raw))
@@ -1201,10 +1201,15 @@ def parse_search_cards(page):
             "cover": cover_m.group(1) if cover_m else "",
             "deleted": attrs.get("deleted", "0") == "1",
         })
+    want_ext = (ext_filter or "").strip().lower()
+    if want_ext in ("", "all"):
+        want_ext = ""
     return [
         b for b in books
-        if not b["deleted"] and is_english(b)
-        and (not b.get("extension") or b["extension"].lower() == "epub")
+        if not b["deleted"]
+        and (not english_only or is_english(b))
+        and (not want_ext or not b.get("extension")
+             or b["extension"].lower() == want_ext)
     ]
 
 
@@ -6203,6 +6208,7 @@ class App:
         self._page = 1
         self._pages_total = 1
         self._genre = "All"
+        self._search_format = "all"
         self._cat_map = {}
         self._cat_href = None
         self._view = ""
@@ -8259,6 +8265,18 @@ class App:
         self._next_pill = Pill(pager, "Next →", self.page_next,
                                kind="secondary")
         self._next_pill.cv.pack(side="left")
+        fmt_box = tk.Frame(pager, bg=BG)
+        fmt_box.pack(side="right")
+        tk.Label(fmt_box, text="Format:", bg=BG, fg=FG3,
+                 font="zf9").pack(side="left", padx=(0, px(6)))
+        self._fmt_pills = {}
+        for fkey, flbl in (("all", "All"), ("epub", "EPUB"), ("pdf", "PDF")):
+            fp = Pill(fmt_box, flbl,
+                      lambda f=fkey: self._set_search_format(f),
+                      kind="chip", height=26)
+            fp.set_active(fkey == self._search_format)
+            fp.cv.pack(side="left", padx=(0, px(4)))
+            self._fmt_pills[fkey] = fp
         self._home_grid = tk.Frame(hv, bg=BG)
         self._home_grid.pack(fill="x", padx=px(21), pady=(0, px(16)))
 
@@ -9471,7 +9489,13 @@ class App:
                                   self.show_view(self._detail_back)),
                  kind="secondary", height=34).cv.pack(side="left")
         else:
-            Pill(cur_row, "Download EPUB",
+            fmts = info.get("formats") or []
+            prim = next(
+                (f for f in fmts if (f.get("extension") or "").lower() == "epub"),
+                fmts[0] if fmts else None)
+            dl_ext = ((prim.get("extension") if prim else None)
+                      or book.get("extension") or "EPUB").upper()
+            Pill(cur_row, f"Download {dl_ext}",
                  lambda b=book, i=info: self.download_smart(b, i),
                  kind="primary", height=34).cv.pack(
                      side="left", padx=(0, px(8)))
@@ -10065,7 +10089,7 @@ class App:
         try:
             url = (f"https://{self.session.domain}/s/?q="
                    + urllib.parse.quote(query)
-                   + "&languages%5B%5D=english&extensions%5B%5D=epub")
+                   + "&languages%5B%5D=english")
             page_html = self.get_page(url)
             books = parse_search_cards(page_html)
             # Prefer EPUB results first
@@ -10380,6 +10404,18 @@ class App:
                        "pages_total": 1, "query": ""})
         self.run(work)
 
+    def _set_search_format(self, fmt):
+        fmt = (fmt or "all").lower()
+        if fmt == self._search_format:
+            return
+        self._search_format = fmt
+        for fkey, pill in getattr(self, "_fmt_pills", {}).items():
+            pill.set_active(fkey == fmt)
+        if self._cat_href:
+            self.do_category_page(1)
+        elif self._query:
+            self.do_search(1, q=self._query)
+
     def do_search(self, page=1, q=None):
         if q is None:
             raw = "" if getattr(self, "_search_has_ph", False) \
@@ -10396,14 +10432,26 @@ class App:
         self.show_view("home")
         self._render_home_loading(f"Searching for “{q}”…")
         self.set_status(f"Searching for '{q}'...")
+        fmt = self._search_format
 
         def work():
+            ext_q = f"&extensions%5B%5D={fmt}" if fmt != "all" else ""
             base = (f"https://{self.session.domain}/s/?q="
                     + urllib.parse.quote(q)
-                    + "&languages%5B%5D=english&extensions%5B%5D=epub")
+                    + "&languages%5B%5D=english" + ext_q)
             url = base if page <= 1 else f"{base}&page={page}"
             page_html = self.get_page(url)
-            books = parse_search_cards(page_html)
+            books = parse_search_cards(
+                page_html, ext_filter=None if fmt == "all" else fmt)
+            # If the English-filtered search returned nothing on page 1
+            # (e.g. untagged language or non-English title), retry unfiltered.
+            if not books and page <= 1:
+                base = (f"https://{self.session.domain}/s/?q="
+                        + urllib.parse.quote(q) + ext_q)
+                page_html = self.get_page(base)
+                books = parse_search_cards(
+                    page_html, ext_filter=None if fmt == "all" else fmt,
+                    english_only=False)
             m = re.search(r"pagesTotal:\s*(\d+)", page_html)
             if m:
                 pages_total = int(m.group(1))
@@ -10452,15 +10500,18 @@ class App:
     def do_category_page(self, page):
         self._page = page
         self._view_nav = "home"
+        fmt = self._search_format
+        ext_q = f"&extensions%5B%5D={fmt}" if fmt != "all" else ""
         base = (f"https://{self.session.domain}{self._cat_href}"
-                f"?languages%5B%5D=english&extensions%5B%5D=epub")
+                f"?languages%5B%5D=english{ext_q}")
         url = base if page <= 1 else f"{base}&page={page}"
         self.set_status(f"Loading {self._genre} books...")
         self._render_home_loading(f"Loading {self._genre} books…")
 
         def work():
             html = self.get_page(url)
-            books = parse_search_cards(html)
+            books = parse_search_cards(
+                html, ext_filter=None if fmt == "all" else fmt)
             m = re.search(r"pagesTotal:\s*(\d+)", html)
             total = int(m.group(1)) if m else (
                 page + 1 if len(books) >= 40 else page)
@@ -10504,7 +10555,7 @@ class App:
             return None, None
         url = (f"https://{self.session.domain}/s/?q="
                + urllib.parse.quote(q)
-               + "&languages%5B%5D=english&extensions%5B%5D=epub")
+               + "&languages%5B%5D=english")
         try:
             page_html = self.get_page(url)
         except Exception:
@@ -11602,7 +11653,8 @@ class App:
         if kind == "search":
             items.append(("Show info",
                           lambda: self.open_detail(b), False))
-            items.append(("Download EPUB",
+            dl_ext = (b.get("extension") or "EPUB").upper()
+            items.append((f"Download {dl_ext}",
                           lambda: self.download_smart(b), False))
             if self._devices:
                 dev = self._devices[self._dev_sel]
